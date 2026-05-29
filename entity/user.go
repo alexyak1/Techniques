@@ -3,8 +3,9 @@ package entity
 import "time"
 
 type Club struct {
-	ID   uint   `json:"id" gorm:"primary_key;auto_increment"`
-	Name string `json:"name" gorm:"not null;size:255"`
+	ID      uint   `json:"id" gorm:"primary_key;auto_increment"`
+	Name    string `json:"name" gorm:"not null;size:255"`
+	TVToken string `json:"tv_token,omitempty" gorm:"size:64;unique_index"`
 }
 
 type User struct {
@@ -96,4 +97,18 @@ type CoachStudent struct {
 	ID        uint `json:"id" gorm:"primary_key;auto_increment"`
 	CoachID   uint `json:"coach_id" gorm:"not null;unique_index:idx_coach_student"`
 	StudentID uint `json:"student_id" gorm:"not null;unique_index:idx_coach_student"`
+}
+
+type CompetitionPhoto struct {
+	ID              uint       `json:"id" gorm:"primary_key;auto_increment"`
+	CompetitionID   uint       `json:"competition_id" gorm:"not null;index"`
+	ClubID          *uint      `json:"club_id,omitempty" gorm:"index"`
+	UploadedByID    uint       `json:"uploaded_by_id" gorm:"not null"`
+	UploaderName    string     `json:"uploader_name,omitempty" gorm:"-"`
+	CompetitionName string     `json:"competition_name,omitempty" gorm:"-"`
+	URL             string     `json:"url" gorm:"not null;size:512"`
+	Status          string     `json:"status" gorm:"not null;size:20;index"`
+	CreatedAt       time.Time  `json:"created_at"`
+	ApprovedAt      *time.Time `json:"approved_at,omitempty"`
+	ApprovedByID    *uint      `json:"approved_by_id,omitempty"`
 }

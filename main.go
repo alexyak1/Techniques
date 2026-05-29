@@ -2,6 +2,8 @@ package main
 
 import (
 	"compress/gzip"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -59,7 +61,8 @@ func cacheMiddleware(next http.Handler) http.Handler {
 			if strings.HasPrefix(r.URL.Path, "/auth/") ||
 				strings.HasPrefix(r.URL.Path, "/user/") ||
 				strings.HasPrefix(r.URL.Path, "/coach/") ||
-				strings.HasPrefix(r.URL.Path, "/admin/") {
+				strings.HasPrefix(r.URL.Path, "/admin/") ||
+				strings.HasPrefix(r.URL.Path, "/public/") {
 				w.Header().Set("Cache-Control", "no-store")
 			} else {
 				w.Header().Set("Cache-Control", "public, max-age=300, stale-while-revalidate=60")
@@ -122,10 +125,22 @@ func initDB() {
 		&entity.License{},
 		&entity.VerificationToken{},
 		&entity.MergeLog{},
+		&entity.CompetitionPhoto{},
 	)
 
 	// Widen competitions.date column for multi-day events
 	database.Connector.Exec("ALTER TABLE competitions MODIFY date VARCHAR(50) NOT NULL")
+
+	// Backfill TV tokens for clubs that don't have one yet
+	var clubsWithoutToken []entity.Club
+	database.Connector.Where("tv_token IS NULL OR tv_token = ''").Find(&clubsWithoutToken)
+	for _, c := range clubsWithoutToken {
+		buf := make([]byte, 16)
+		if _, err := rand.Read(buf); err == nil {
+			token := hex.EncodeToString(buf)
+			database.Connector.Model(&entity.Club{}).Where("id = ?", c.ID).Update("tv_token", token)
+		}
+	}
 
 	// Seed default admin if none exists
 	var count int
@@ -176,6 +191,9 @@ func handleRequests() {
 	myRouter.HandleFunc("/kata", controllers.CreateKataTechnique).Methods("POST")
 	myRouter.HandleFunc("/kata", controllers.GetAllKataTechniques)
 
+	// Public TV slideshow endpoint (no auth, token-gated)
+	myRouter.HandleFunc("/public/tvshow/{token}/photos", controllers.PublicTVShowPhotos).Methods("GET")
+
 	// Public auth routes
 	myRouter.HandleFunc("/auth/register", controllers.Register).Methods("POST")
 	myRouter.HandleFunc("/auth/login", controllers.Login).Methods("POST")
@@ -211,6 +229,9 @@ func handleRequests() {
 	protected.HandleFunc("/user/competitions/{id}", controllers.DeleteCompetition).Methods("DELETE")
 	protected.HandleFunc("/user/quiz-results", controllers.SaveQuizResult).Methods("POST")
 	protected.HandleFunc("/user/quiz-results", controllers.GetUserQuizResults).Methods("GET")
+	protected.HandleFunc("/user/competitions/{id}/photos", controllers.UploadCompetitionPhoto).Methods("POST")
+	protected.HandleFunc("/user/competitions/{id}/photos", controllers.ListCompetitionPhotos).Methods("GET")
+	protected.HandleFunc("/user/photos/{id}", controllers.UserDeletePhoto).Methods("DELETE")
 
 	// Coach + Admin routes
 	coachRoutes := myRouter.PathPrefix("/coach").Subrouter()
@@ -249,6 +270,9 @@ func handleRequests() {
 	coachRoutes.HandleFunc("/club-requests", controllers.GetClubRequests).Methods("GET")
 	coachRoutes.HandleFunc("/approve-coach/{id}", controllers.ApproveCoach).Methods("PUT")
 	coachRoutes.HandleFunc("/reject-coach/{id}", controllers.RejectCoach).Methods("PUT")
+	coachRoutes.HandleFunc("/photos/pending", controllers.ListPendingPhotos).Methods("GET")
+	coachRoutes.HandleFunc("/photos/{id}/approve", controllers.ApprovePhoto).Methods("PUT")
+	coachRoutes.HandleFunc("/photos/{id}", controllers.CoachDeletePhoto).Methods("DELETE")
 
 	// Admin-only routes
 	adminRoutes := myRouter.PathPrefix("/admin").Subrouter()

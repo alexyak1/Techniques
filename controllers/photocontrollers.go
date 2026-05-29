@@ -1,0 +1,366 @@
+package controllers
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"main/database"
+	"main/entity"
+	"main/middleware"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/mux"
+)
+
+var allowedPhotoExt = map[string]bool{
+	".jpg":  true,
+	".jpeg": true,
+	".png":  true,
+	".gif":  true,
+	".webp": true,
+}
+
+// hydrateCompetitionPhotos fills UploaderName and CompetitionName for a slice.
+func hydrateCompetitionPhotos(photos []entity.CompetitionPhoto) {
+	if len(photos) == 0 {
+		return
+	}
+	userIDs := map[uint]bool{}
+	compIDs := map[uint]bool{}
+	for _, p := range photos {
+		userIDs[p.UploadedByID] = true
+		compIDs[p.CompetitionID] = true
+	}
+	userIDList := make([]uint, 0, len(userIDs))
+	for id := range userIDs {
+		userIDList = append(userIDList, id)
+	}
+	compIDList := make([]uint, 0, len(compIDs))
+	for id := range compIDs {
+		compIDList = append(compIDList, id)
+	}
+	var users []entity.User
+	database.Connector.Where("id IN (?)", userIDList).Find(&users)
+	nameByUser := map[uint]string{}
+	for _, u := range users {
+		nameByUser[u.ID] = u.Name
+	}
+	var comps []entity.Competition
+	database.Connector.Where("id IN (?)", compIDList).Find(&comps)
+	nameByComp := map[uint]string{}
+	for _, c := range comps {
+		nameByComp[c.ID] = c.Name
+	}
+	for i := range photos {
+		photos[i].UploaderName = nameByUser[photos[i].UploadedByID]
+		photos[i].CompetitionName = nameByComp[photos[i].CompetitionID]
+	}
+}
+
+// UploadCompetitionPhoto handles POST /user/competitions/{id}/photos
+func UploadCompetitionPhoto(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
+
+	competitionID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
+	if err != nil {
+		http.Error(w, `{"error":"Invalid competition ID"}`, http.StatusBadRequest)
+		return
+	}
+
+	var competition entity.Competition
+	if database.Connector.First(&competition, competitionID).RecordNotFound() {
+		http.Error(w, `{"error":"Competition not found"}`, http.StatusNotFound)
+		return
+	}
+
+	var uploader entity.User
+	database.Connector.First(&uploader, userID)
+
+	// Students may only upload to their own competitions or to competitions in their club.
+	if role == "student" {
+		ownsCompetition := competition.UserID == userID
+		sameClub := competition.ClubID != nil && uploader.ClubID != nil && *competition.ClubID == *uploader.ClubID && uploader.ClubStatus == "approved"
+		if !ownsCompetition && !sameClub {
+			http.Error(w, `{"error":"Not authorized to upload to this competition"}`, http.StatusForbidden)
+			return
+		}
+	}
+
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		http.Error(w, `{"error":"Failed to parse upload"}`, http.StatusBadRequest)
+		return
+	}
+
+	file, header, err := r.FormFile("photo")
+	if err != nil {
+		http.Error(w, `{"error":"No photo file provided"}`, http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if !allowedPhotoExt[ext] {
+		http.Error(w, `{"error":"Only jpg, png, gif, webp files are allowed"}`, http.StatusBadRequest)
+		return
+	}
+
+	uploadDir := "/app/uploads"
+	os.MkdirAll(uploadDir, 0755)
+
+	filename := fmt.Sprintf("competition_%d_%d_%d%s", competition.ID, userID, time.Now().UnixNano(), ext)
+	filePath := filepath.Join(uploadDir, filename)
+
+	dst, err := os.Create(filePath)
+	if err != nil {
+		http.Error(w, `{"error":"Failed to save file"}`, http.StatusInternalServerError)
+		return
+	}
+	defer dst.Close()
+
+	if _, err := io.Copy(dst, file); err != nil {
+		http.Error(w, `{"error":"Failed to save file"}`, http.StatusInternalServerError)
+		return
+	}
+
+	status := "pending"
+	var approvedAt *time.Time
+	var approvedBy *uint
+	if role == "coach" || role == "admin" {
+		status = "approved"
+		now := time.Now()
+		approvedAt = &now
+		uid := userID
+		approvedBy = &uid
+	}
+
+	photo := entity.CompetitionPhoto{
+		CompetitionID: competition.ID,
+		ClubID:        competition.ClubID,
+		UploadedByID:  userID,
+		URL:           "/uploads/" + filename,
+		Status:        status,
+		CreatedAt:     time.Now(),
+		ApprovedAt:    approvedAt,
+		ApprovedByID:  approvedBy,
+	}
+	if err := database.Connector.Create(&photo).Error; err != nil {
+		os.Remove(filePath)
+		http.Error(w, `{"error":"Failed to record photo"}`, http.StatusInternalServerError)
+		return
+	}
+
+	photo.UploaderName = uploader.Name
+	photo.CompetitionName = competition.Name
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(photo)
+}
+
+// ListCompetitionPhotos handles GET /user/competitions/{id}/photos
+// Returns all photos for the competition (approved + own pending) visible to the requester.
+func ListCompetitionPhotos(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
+
+	competitionID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
+	if err != nil {
+		http.Error(w, `{"error":"Invalid competition ID"}`, http.StatusBadRequest)
+		return
+	}
+
+	var photos []entity.CompetitionPhoto
+	q := database.Connector.Where("competition_id = ?", competitionID)
+	if role == "student" {
+		// Students see approved + their own pending uploads.
+		q = q.Where("status = ? OR uploaded_by_id = ?", "approved", userID)
+	}
+	q.Order("created_at DESC").Find(&photos)
+	hydrateCompetitionPhotos(photos)
+
+	if photos == nil {
+		photos = []entity.CompetitionPhoto{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(photos)
+}
+
+// ListPendingPhotos handles GET /coach/photos/pending
+func ListPendingPhotos(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
+
+	var photos []entity.CompetitionPhoto
+	q := database.Connector.Where("status = ?", "pending")
+	if role != "admin" {
+		clubID := getCoachClubID(userID)
+		if clubID == nil {
+			http.Error(w, `{"error":"Coach is not associated with an approved club"}`, http.StatusForbidden)
+			return
+		}
+		q = q.Where("club_id = ?", *clubID)
+	}
+	q.Order("created_at DESC").Find(&photos)
+	hydrateCompetitionPhotos(photos)
+
+	if photos == nil {
+		photos = []entity.CompetitionPhoto{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(photos)
+}
+
+// ApprovePhoto handles PUT /coach/photos/{id}/approve
+func ApprovePhoto(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
+
+	photoID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
+	if err != nil {
+		http.Error(w, `{"error":"Invalid photo ID"}`, http.StatusBadRequest)
+		return
+	}
+
+	var photo entity.CompetitionPhoto
+	if database.Connector.First(&photo, photoID).RecordNotFound() {
+		http.Error(w, `{"error":"Photo not found"}`, http.StatusNotFound)
+		return
+	}
+
+	if role != "admin" {
+		clubID := getCoachClubID(userID)
+		if clubID == nil || photo.ClubID == nil || *clubID != *photo.ClubID {
+			http.Error(w, `{"error":"Not authorized"}`, http.StatusForbidden)
+			return
+		}
+	}
+
+	now := time.Now()
+	uid := userID
+	database.Connector.Model(&photo).Updates(map[string]interface{}{
+		"status":         "approved",
+		"approved_at":    &now,
+		"approved_by_id": &uid,
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "approved"})
+}
+
+// CoachDeletePhoto handles DELETE /coach/photos/{id} (rejects pending or removes approved)
+func CoachDeletePhoto(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
+
+	photoID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
+	if err != nil {
+		http.Error(w, `{"error":"Invalid photo ID"}`, http.StatusBadRequest)
+		return
+	}
+
+	var photo entity.CompetitionPhoto
+	if database.Connector.First(&photo, photoID).RecordNotFound() {
+		http.Error(w, `{"error":"Photo not found"}`, http.StatusNotFound)
+		return
+	}
+
+	if role != "admin" {
+		clubID := getCoachClubID(userID)
+		if clubID == nil || photo.ClubID == nil || *clubID != *photo.ClubID {
+			http.Error(w, `{"error":"Not authorized"}`, http.StatusForbidden)
+			return
+		}
+	}
+
+	deletePhotoFile(photo.URL)
+	database.Connector.Delete(&photo)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "deleted"})
+}
+
+// UserDeletePhoto handles DELETE /user/photos/{id} — uploader removes their own.
+func UserDeletePhoto(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.GetUserIDFromContext(r)
+
+	photoID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
+	if err != nil {
+		http.Error(w, `{"error":"Invalid photo ID"}`, http.StatusBadRequest)
+		return
+	}
+
+	var photo entity.CompetitionPhoto
+	if database.Connector.First(&photo, photoID).RecordNotFound() {
+		http.Error(w, `{"error":"Photo not found"}`, http.StatusNotFound)
+		return
+	}
+
+	if photo.UploadedByID != userID {
+		http.Error(w, `{"error":"Not authorized"}`, http.StatusForbidden)
+		return
+	}
+
+	deletePhotoFile(photo.URL)
+	database.Connector.Delete(&photo)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "deleted"})
+}
+
+// PublicTVShowPhotos handles GET /public/tvshow/{token}/photos[?since_id=N]
+// No auth required. Token identifies the club. Returns approved photos newest first.
+func PublicTVShowPhotos(w http.ResponseWriter, r *http.Request) {
+	token := mux.Vars(r)["token"]
+	if token == "" {
+		http.Error(w, `{"error":"Invalid token"}`, http.StatusBadRequest)
+		return
+	}
+
+	var club entity.Club
+	if database.Connector.Where("tv_token = ?", token).First(&club).RecordNotFound() {
+		http.Error(w, `{"error":"Unknown TV"}`, http.StatusNotFound)
+		return
+	}
+
+	q := database.Connector.
+		Where("status = ?", "approved").
+		Where("club_id = ?", club.ID)
+
+	if sinceStr := r.URL.Query().Get("since_id"); sinceStr != "" {
+		if since, err := strconv.ParseUint(sinceStr, 10, 64); err == nil {
+			q = q.Where("id > ?", since)
+		}
+	}
+
+	var photos []entity.CompetitionPhoto
+	q.Order("created_at DESC").Find(&photos)
+	hydrateCompetitionPhotos(photos)
+
+	if photos == nil {
+		photos = []entity.CompetitionPhoto{}
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(photos)
+}
+
+// deletePhotoFile removes the file at /app/uploads matching the stored URL.
+func deletePhotoFile(url string) {
+	if !strings.HasPrefix(url, "/uploads/") {
+		return
+	}
+	name := strings.TrimPrefix(url, "/uploads/")
+	// Defensive: refuse paths that try to escape the uploads dir.
+	if strings.Contains(name, "..") || strings.ContainsAny(name, "/\\") {
+		return
+	}
+	os.Remove(filepath.Join("/app/uploads", name))
+}
