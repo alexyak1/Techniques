@@ -231,6 +231,8 @@ func handleRequests() {
 	protected.HandleFunc("/user/quiz-results", controllers.GetUserQuizResults).Methods("GET")
 	protected.HandleFunc("/user/competitions/{id}/photos", controllers.UploadCompetitionPhoto).Methods("POST")
 	protected.HandleFunc("/user/competitions/{id}/photos", controllers.ListCompetitionPhotos).Methods("GET")
+	protected.HandleFunc("/user/club-event-photos", controllers.UploadClubEventPhoto).Methods("POST")
+	protected.HandleFunc("/user/club-event-photos", controllers.ListClubEventPhotos).Methods("GET")
 	protected.HandleFunc("/user/photos/{id}", controllers.UserDeletePhoto).Methods("DELETE")
 
 	// Coach + Admin routes

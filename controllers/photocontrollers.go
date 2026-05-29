@@ -162,6 +162,148 @@ func UploadCompetitionPhoto(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(photo)
 }
 
+// ListClubEventPhotos handles GET /user/club-event-photos?name=X&date=Y
+// Returns photos for ALL competition rows in the requester's club matching the event (name, date).
+// Students see approved + their own pending; coach/admin see everything.
+func ListClubEventPhotos(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
+
+	name := r.URL.Query().Get("name")
+	date := r.URL.Query().Get("date")
+	if name == "" || date == "" {
+		http.Error(w, `{"error":"name and date are required"}`, http.StatusBadRequest)
+		return
+	}
+
+	var user entity.User
+	database.Connector.First(&user, userID)
+	if user.ClubID == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte("[]"))
+		return
+	}
+
+	var compIDs []uint
+	database.Connector.Model(&entity.Competition{}).
+		Where("name = ? AND date = ? AND club_id = ?", name, date, *user.ClubID).
+		Pluck("id", &compIDs)
+	if len(compIDs) == 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte("[]"))
+		return
+	}
+
+	var photos []entity.CompetitionPhoto
+	q := database.Connector.Where("competition_id IN (?)", compIDs)
+	if role == "student" {
+		q = q.Where("status = ? OR uploaded_by_id = ?", "approved", userID)
+	}
+	q.Order("created_at DESC").Find(&photos)
+	hydrateCompetitionPhotos(photos)
+	if photos == nil {
+		photos = []entity.CompetitionPhoto{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(photos)
+}
+
+// UploadClubEventPhoto handles POST /user/club-event-photos?name=X&date=Y
+// Attaches the photo to ANY competition row matching (name, date, club_id). Coach/admin auto-approved.
+func UploadClubEventPhoto(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
+
+	name := r.URL.Query().Get("name")
+	date := r.URL.Query().Get("date")
+	if name == "" || date == "" {
+		http.Error(w, `{"error":"name and date are required"}`, http.StatusBadRequest)
+		return
+	}
+
+	var uploader entity.User
+	database.Connector.First(&uploader, userID)
+	if uploader.ClubID == nil {
+		http.Error(w, `{"error":"You are not in a club"}`, http.StatusForbidden)
+		return
+	}
+
+	var anchor entity.Competition
+	if database.Connector.
+		Where("name = ? AND date = ? AND club_id = ?", name, date, *uploader.ClubID).
+		First(&anchor).RecordNotFound() {
+		http.Error(w, `{"error":"Event not found in your club"}`, http.StatusNotFound)
+		return
+	}
+
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		http.Error(w, `{"error":"Failed to parse upload"}`, http.StatusBadRequest)
+		return
+	}
+	file, header, err := r.FormFile("photo")
+	if err != nil {
+		http.Error(w, `{"error":"No photo file provided"}`, http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if !allowedPhotoExt[ext] {
+		http.Error(w, `{"error":"Only jpg, png, gif, webp files are allowed"}`, http.StatusBadRequest)
+		return
+	}
+
+	uploadDir := "/app/uploads"
+	os.MkdirAll(uploadDir, 0755)
+	filename := fmt.Sprintf("competition_%d_%d_%d%s", anchor.ID, userID, time.Now().UnixNano(), ext)
+	filePath := filepath.Join(uploadDir, filename)
+
+	dst, err := os.Create(filePath)
+	if err != nil {
+		http.Error(w, `{"error":"Failed to save file"}`, http.StatusInternalServerError)
+		return
+	}
+	defer dst.Close()
+	if _, err := io.Copy(dst, file); err != nil {
+		http.Error(w, `{"error":"Failed to save file"}`, http.StatusInternalServerError)
+		return
+	}
+
+	status := "pending"
+	var approvedAt *time.Time
+	var approvedBy *uint
+	if role == "coach" || role == "admin" {
+		status = "approved"
+		now := time.Now()
+		approvedAt = &now
+		uid := userID
+		approvedBy = &uid
+	}
+
+	photo := entity.CompetitionPhoto{
+		CompetitionID: anchor.ID,
+		ClubID:        anchor.ClubID,
+		UploadedByID:  userID,
+		URL:           "/uploads/" + filename,
+		Status:        status,
+		CreatedAt:     time.Now(),
+		ApprovedAt:    approvedAt,
+		ApprovedByID:  approvedBy,
+	}
+	if err := database.Connector.Create(&photo).Error; err != nil {
+		os.Remove(filePath)
+		http.Error(w, `{"error":"Failed to record photo"}`, http.StatusInternalServerError)
+		return
+	}
+
+	photo.UploaderName = uploader.Name
+	photo.CompetitionName = anchor.Name
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(photo)
+}
+
 // ListCompetitionPhotos handles GET /user/competitions/{id}/photos
 // Returns all photos for the competition (approved + own pending) visible to the requester.
 func ListCompetitionPhotos(w http.ResponseWriter, r *http.Request) {
