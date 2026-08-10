@@ -3,9 +3,12 @@ package middleware
 import (
 	"context"
 	"fmt"
+	"main/database"
+	"main/entity"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -79,10 +82,48 @@ func AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		TouchLastSeen(claims.UserID)
+
 		ctx := context.WithValue(r.Context(), UserIDKey, claims.UserID)
 		ctx = context.WithValue(ctx, RoleKey, claims.Role)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// Sessions last 24h (30 days with "remember me"), so a returning user restores
+// their token without ever posting to /login again. Stamping last_seen_at on
+// every authenticated request is what makes the admin activity stats reflect
+// real usage rather than how often people were forced to re-enter a password.
+const lastSeenInterval = 15 * time.Minute
+
+var (
+	lastSeenMu    sync.Mutex
+	lastSeenCache = make(map[uint]time.Time)
+)
+
+// TouchLastSeen records that a user is active, writing to the DB at most once
+// per lastSeenInterval per user so a busy page doesn't turn into a write storm.
+func TouchLastSeen(userID uint) {
+	if userID == 0 || database.Connector == nil {
+		return
+	}
+
+	now := time.Now()
+
+	lastSeenMu.Lock()
+	if seen, ok := lastSeenCache[userID]; ok && now.Sub(seen) < lastSeenInterval {
+		lastSeenMu.Unlock()
+		return
+	}
+	// Keep the throttle map from growing without bound on a long-running server.
+	if len(lastSeenCache) > 10000 {
+		lastSeenCache = make(map[uint]time.Time)
+	}
+	lastSeenCache[userID] = now
+	lastSeenMu.Unlock()
+
+	// UpdateColumn skips callbacks so this doesn't churn users.updated_at.
+	database.Connector.Model(&entity.User{}).Where("id = ?", userID).UpdateColumn("last_seen_at", now)
 }
 
 func RequireRole(roles ...string) func(http.Handler) http.Handler {

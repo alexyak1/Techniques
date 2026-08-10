@@ -131,8 +131,13 @@ func VerifyEmail(w http.ResponseWriter, r *http.Request) {
 	// Mark token as used
 	database.Connector.Model(&vt).Update("used", true)
 
-	// Verify the user
-	database.Connector.Model(&entity.User{}).Where("email = ?", vt.Email).Update("email_verified", true)
+	// Verify the user. This hands back a JWT below, so it counts as a login.
+	now := time.Now()
+	database.Connector.Model(&entity.User{}).Where("email = ?", vt.Email).Updates(map[string]interface{}{
+		"email_verified": true,
+		"last_login_at":  now,
+		"last_seen_at":   now,
+	})
 
 	// Load user and generate JWT
 	var user entity.User
@@ -181,8 +186,12 @@ func Login(w http.ResponseWriter, r *http.Request) {
 
 	// Record last login
 	now := time.Now()
-	database.Connector.Model(&user).Update("last_login_at", now)
+	database.Connector.Model(&user).Updates(map[string]interface{}{
+		"last_login_at": now,
+		"last_seen_at":  now,
+	})
 	user.LastLoginAt = &now
+	user.LastSeenAt = &now
 
 	duration := 24 * time.Hour
 	if req.Remember {
@@ -439,9 +448,13 @@ func AcceptInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Accepting an invite returns a JWT below, so it counts as a login too.
+	now := time.Now()
 	database.Connector.Model(&entity.User{}).Where("email = ?", vt.Email).Updates(map[string]interface{}{
 		"password_hash":  string(hash),
 		"email_verified": true,
+		"last_login_at":  now,
+		"last_seen_at":   now,
 	})
 
 	var user entity.User

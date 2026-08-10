@@ -1408,19 +1408,20 @@ func AdminDashboard(w http.ResponseWriter, r *http.Request) {
 		Role        string     `json:"role"`
 		ClubName    string     `json:"club_name"`
 		LastLoginAt *time.Time `json:"last_login_at"`
+		LastSeenAt  *time.Time `json:"last_seen_at"`
 		CreatedAt   time.Time  `json:"created_at"`
 	}
 
 	var users []UserActivity
 	database.Connector.Raw(`
 		SELECT u.id, u.name, COALESCE(u.email, '') as email, u.role,
-			COALESCE(c.name, '') as club_name, u.last_login_at, u.created_at
+			COALESCE(c.name, '') as club_name, u.last_login_at, u.last_seen_at, u.created_at
 		FROM users u
 		LEFT JOIN clubs c ON u.club_id = c.id
-		ORDER BY u.last_login_at DESC
+		ORDER BY COALESCE(u.last_seen_at, u.last_login_at) DESC
 	`).Scan(&users)
 
-	var totalStudents, totalCoaches, totalAdmins, activeThisWeek, activeThisMonth, neverLoggedIn int
+	var totalStudents, totalCoaches, totalAdmins, activeThisWeek, activeThisMonth, neverActive int
 	now := time.Now()
 	weekAgo := now.AddDate(0, 0, -7)
 	monthAgo := now.AddDate(0, -1, 0)
@@ -1434,27 +1435,37 @@ func AdminDashboard(w http.ResponseWriter, r *http.Request) {
 		case "admin":
 			totalAdmins++
 		}
-		if u.LastLoginAt == nil {
-			neverLoggedIn++
+
+		// Activity means "last used the app", which is last_seen_at. Fall back to
+		// last_login_at for rows written before last_seen_at existed.
+		lastActive := u.LastSeenAt
+		if lastActive == nil || (u.LastLoginAt != nil && u.LastLoginAt.After(*lastActive)) {
+			if u.LastLoginAt != nil {
+				lastActive = u.LastLoginAt
+			}
+		}
+
+		if lastActive == nil {
+			neverActive++
 		} else {
-			if u.LastLoginAt.After(weekAgo) {
+			if lastActive.After(weekAgo) {
 				activeThisWeek++
 			}
-			if u.LastLoginAt.After(monthAgo) {
+			if lastActive.After(monthAgo) {
 				activeThisMonth++
 			}
 		}
 	}
 
 	result := map[string]interface{}{
-		"total_users":      len(users),
-		"total_students":   totalStudents,
-		"total_coaches":    totalCoaches,
-		"total_admins":     totalAdmins,
-		"active_this_week": activeThisWeek,
+		"total_users":       len(users),
+		"total_students":    totalStudents,
+		"total_coaches":     totalCoaches,
+		"total_admins":      totalAdmins,
+		"active_this_week":  activeThisWeek,
 		"active_this_month": activeThisMonth,
-		"never_logged_in":  neverLoggedIn,
-		"users":            users,
+		"never_logged_in":   neverActive,
+		"users":             users,
 	}
 
 	w.Header().Set("Content-Type", "application/json")

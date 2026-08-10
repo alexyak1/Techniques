@@ -131,6 +131,10 @@ func initDB() {
 	// Widen competitions.date column for multi-day events
 	database.Connector.Exec("ALTER TABLE competitions MODIFY date VARCHAR(50) NOT NULL")
 
+	// Seed last_seen_at from the login history we already have, so the admin
+	// activity stats don't reset to zero when last_seen_at is introduced.
+	database.Connector.Exec("UPDATE users SET last_seen_at = last_login_at WHERE last_seen_at IS NULL AND last_login_at IS NOT NULL")
+
 	// Backfill TV tokens for clubs that don't have one yet
 	var clubsWithoutToken []entity.Club
 	database.Connector.Where("tv_token IS NULL OR tv_token = ''").Find(&clubsWithoutToken)
