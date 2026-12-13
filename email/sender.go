@@ -172,23 +172,24 @@ func SendClubApplication(toEmail, clubName, city, notes, applicantName, applican
 		body += text("They wrote: " + esc(notes))
 	}
 	body += button("Review application", reviewLink, "") +
-		smallText("The club stays hidden, and its applicant has no coach access, until you approve it.")
+		smallText("The club stays hidden until you approve it. Its coach can already use it privately: add students, events and competitions.")
 	return sendHTML(toEmail, subject, emailTemplate("Club awaiting approval", body))
 }
 
 // SendClubDecision tells the applicant how their club application went.
-func SendClubDecision(toEmail, clubName string, approved bool, loginLink string) error {
+// accountLink is only used for an approval.
+func SendClubDecision(toEmail, clubName string, approved bool, accountLink string) error {
 	if approved {
 		subject := fmt.Sprintf("%s is approved — JudoQuiz", clubName)
 		body := text(fmt.Sprintf("Good news: <strong style=\"color:#fff;\">%s</strong> has been approved on JudoQuiz.", esc(clubName))) +
-			text("You are now the coach of the club. Sign in to add your students and events.") +
-			button("Sign in", loginLink, "")
+			text("The club is now public: people can find it in the club list and ask to join, and your TV slideshow link works. Everything you have already added stays as it is.") +
+			button("Open your club", accountLink, "")
 		return sendHTML(toEmail, subject, emailTemplate("Your club is approved", body))
 	}
-	subject := "Your club application — JudoQuiz"
-	body := text(fmt.Sprintf("We couldn't approve <strong style=\"color:#fff;\">%s</strong> on JudoQuiz this time.", esc(clubName))) +
-		text("If you think this is a mistake, or you'd like to apply again with more details, just reply to this email.")
-	return sendHTML(toEmail, subject, emailTemplate("Club application", body))
+	subject := "Your club on JudoQuiz"
+	body := text(fmt.Sprintf("We haven't approved <strong style=\"color:#fff;\">%s</strong> for the public club list on JudoQuiz.", esc(clubName))) +
+		text("The club stays private: it isn't listed, people can't join it from the club list and its TV slideshow link doesn't open. You can keep using it for your own students and events. If you think this is a mistake, just reply to this email.")
+	return sendHTML(toEmail, subject, emailTemplate("About your club", body))
 }
 
 func SendNotification(toEmail, subject, body string) error {

@@ -1030,16 +1030,32 @@ func CoachCreateStudent(w http.ResponseWriter, r *http.Request) {
 	// Determine club: explicit > new club > coach's club
 	var clubID *uint
 	if req.NewClubName != "" {
-		// Same rule as every other new club: private until an admin approves it.
-		now := time.Now()
-		club := newClubRecord(req.NewClubName, entity.ClubStatusPending)
-		club.ApplicantID = &coachID
-		club.AppliedAt = &now
-		database.Connector.Create(&club)
+		// Same rule as every other new club: private until an admin approves it,
+		// unless an admin is the one creating it.
+		clubName, ok := vetNewClubName(w, coachID, role, req.NewClubName)
+		if !ok {
+			return
+		}
+		status := entity.ClubStatusPending
+		if role == "admin" {
+			status = entity.ClubStatusApproved
+		}
+		club := newClubRecord(clubName, status)
+		if status == entity.ClubStatusPending {
+			now := time.Now()
+			club.ApplicantID = &coachID
+			club.AppliedAt = &now
+		}
+		if err := database.Connector.Create(&club).Error; err != nil {
+			http.Error(w, `{"error":"Failed to create club"}`, http.StatusInternalServerError)
+			return
+		}
 		clubID = &club.ID
-		var coach entity.User
-		database.Connector.First(&coach, coachID)
-		go notifyAdminsOfClub(club, coach)
+		if status == entity.ClubStatusPending {
+			var coach entity.User
+			database.Connector.First(&coach, coachID)
+			go notifyAdminsOfClub(club, coach)
+		}
 	} else if req.ClubID != nil {
 		if own := getCoachClubID(coachID); role != "admin" && (own == nil || *own != *req.ClubID) {
 			http.Error(w, `{"error":"You can only add students to your own club"}`, http.StatusForbidden)
@@ -1424,6 +1440,10 @@ func CoachUpdateStudentProfile(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(user)
 }
 
+// maxInvitesUnapprovedClub is how many account invitations a coach may send per
+// day while their club is still waiting for approval.
+const maxInvitesUnapprovedClub = 10
+
 func InviteStudent(w http.ResponseWriter, r *http.Request) {
 	studentID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	if err != nil {
@@ -1454,6 +1474,18 @@ func InviteStudent(w http.ResponseWriter, r *http.Request) {
 	if database.Connector.Where("email = ? AND id != ?", req.Email, studentID).First(&existing).Error == nil {
 		http.Error(w, `{"error":"Email already in use by another account"}`, http.StatusConflict)
 		return
+	}
+
+	// This sends mail to any address it is given, and anyone can run a club that
+	// nobody at JudoQuiz has looked at yet, so until the club is approved the
+	// number of invitations is capped.
+	if inviter := middleware.GetUserIDFromContext(r); middleware.GetUserRoleFromContext(r) != "admin" {
+		if own := getCoachClubID(inviter); own == nil || !clubIsApproved(*own) {
+			if ok, _ := middleware.Allow(fmt.Sprintf("invite:%d", inviter), maxInvitesUnapprovedClub, 24*time.Hour); !ok {
+				http.Error(w, fmt.Sprintf(`{"error":"Your club is waiting for approval, so you can send up to %d invitations a day until it is approved."}`, maxInvitesUnapprovedClub), http.StatusTooManyRequests)
+				return
+			}
+		}
 	}
 
 	// Set email on student
@@ -1804,8 +1836,8 @@ func CoachCreateClub(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
-	if req.Name == "" {
-		http.Error(w, `{"error":"Club name is required"}`, http.StatusBadRequest)
+	name, ok := vetNewClubName(w, userID, role, req.Name)
+	if !ok {
 		return
 	}
 
@@ -1815,7 +1847,7 @@ func CoachCreateClub(w http.ResponseWriter, r *http.Request) {
 	if role == "admin" {
 		status = entity.ClubStatusApproved
 	}
-	club := newClubRecord(req.Name, status)
+	club := newClubRecord(name, status)
 	if status == entity.ClubStatusPending {
 		now := time.Now()
 		club.ApplicantID = &userID

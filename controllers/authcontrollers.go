@@ -33,8 +33,9 @@ func getFrontendURL() string {
 
 // Register creates account (unverified) and sends verification email.
 // When club_name is present the sign-up is also an application to start that
-// club: the account is an ordinary student account and the club stays pending
-// (see clubapplications.go) until an admin approves it.
+// club. The account stays an ordinary student account until the email is
+// verified; VerifyEmail then makes it the coach of the new club, which stays
+// private until an admin approves it (see clubapplications.go).
 func Register(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email    string `json:"email"`
@@ -182,7 +183,16 @@ func VerifyEmail(w http.ResponseWriter, r *http.Request) {
 		"last_seen_at":   now,
 	})
 
-	// Load user and generate JWT
+	// Someone who signed up with a club becomes its coach now that the address is
+	// proven to be theirs, so they can start filling the club in at once. It is
+	// idempotent, which covers a second register link being used.
+	var verified entity.User
+	if database.Connector.Where("email = ?", vt.Email).First(&verified).Error == nil {
+		startClubForApplicant(verified.ID)
+	}
+
+	// Load user and generate JWT (after the step above, so the token has the
+	// coach role and no second sign-in is needed)
 	var user entity.User
 	database.Connector.Preload("Club").Preload("Belts").Preload("Licenses").Preload("Competitions").Preload("QuizResults").
 		Where("email = ?", vt.Email).First(&user)

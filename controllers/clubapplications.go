@@ -22,9 +22,14 @@ import (
 
 // A new club is private until a JudoQuiz admin approves it. Until then it is
 // left out of the club lists people join from and its TV slideshow link does
-// not resolve. A student who applies for a club gets no coach powers either:
-// the coach routes trust every coach to see and change other clubs' students,
-// so the role is only handed out in ApproveClub, after the admin has looked.
+// not resolve, but the person who started it can already use it: they become
+// its coach as soon as their email is confirmed (startClubForApplicant) and can
+// add students, competitions and events. Approval only decides whether the
+// club is public.
+//
+// That is safe because every /coach handler keeps a coach inside their own club
+// (coachscope.go) and the mail a coach can trigger is capped while the club is
+// unapproved (InviteStudent). Anything new under /coach must keep that true.
 
 const (
 	maxClubNameLen  = 100
@@ -97,6 +102,39 @@ func clubNameTaken(name string, applicantID uint) bool {
 	return n > 0
 }
 
+// hasPendingClub reports whether the user already has a club waiting for review.
+func hasPendingClub(userID uint) bool {
+	var n int
+	database.Connector.Model(&entity.Club{}).
+		Where("applicant_id = ? AND status = ?", userID, entity.ClubStatusPending).Count(&n)
+	return n > 0
+}
+
+// vetNewClubName checks the name of a club that a coach or admin is creating
+// from inside their account, and answers the request itself when it isn't
+// acceptable. A coach may have one club waiting for review at a time and can't
+// reuse a name that is taken: every such club emails the admins, and anyone can
+// become a coach, so without a limit one account could fill the review queue.
+func vetNewClubName(w http.ResponseWriter, userID uint, role, raw string) (string, bool) {
+	in := clubApplicationInput{Name: raw}
+	if msg := in.normalize(); msg != "" {
+		http.Error(w, `{"error":"`+msg+`"}`, http.StatusBadRequest)
+		return "", false
+	}
+	if role == "admin" {
+		return in.Name, true
+	}
+	if hasPendingClub(userID) {
+		http.Error(w, `{"error":"You already have a club waiting for approval."}`, http.StatusConflict)
+		return "", false
+	}
+	if clubNameTaken(in.Name, userID) {
+		http.Error(w, `{"error":"A club with that name already exists"}`, http.StatusConflict)
+		return "", false
+	}
+	return in.Name, true
+}
+
 // clubIsApproved reports whether a club exists and is public.
 func clubIsApproved(clubID uint) bool {
 	var n int
@@ -132,6 +170,32 @@ func saveClubApplication(applicantID uint, in clubApplicationInput) (club entity
 	club.AppliedAt = &now
 	err = database.Connector.Create(&club).Error
 	return club, true, err
+}
+
+// startClubForApplicant makes a student the coach of the club they applied for,
+// and a member of it, so they can start filling it in before the admin has
+// reviewed it. It returns false when they have no open application or aren't a
+// student (coaches and admins keep the role and club they have).
+//
+// Callers must only use it for someone who has proven they own their email:
+// either they just verified it or they are already signed in. Register takes
+// over an existing unverified student account, so doing this at sign-up would
+// let anyone pull another person's student record into a club of their own by
+// typing that person's address.
+func startClubForApplicant(userID uint) (club entity.Club, started bool) {
+	if database.Connector.
+		Where("applicant_id = ? AND status = ?", userID, entity.ClubStatusPending).
+		Order("id DESC").First(&club).Error != nil {
+		return club, false
+	}
+	res := database.Connector.Model(&entity.User{}).
+		Where("id = ? AND role = ?", userID, "student").
+		Updates(map[string]interface{}{
+			"role":        "coach",
+			"club_id":     club.ID,
+			"club_status": "approved",
+		})
+	return club, res.Error == nil && res.RowsAffected > 0
 }
 
 // adminRecipients are the addresses told about new applications: every admin
@@ -205,6 +269,12 @@ func ApplyForClub(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"Coaches and admins create clubs from their account instead"}`, http.StatusForbidden)
 		return
 	}
+	// Starting a club makes them a member of it, which would silently take them
+	// out of the club they train in now. A waiting join request is fine to drop.
+	if user.ClubID != nil && user.ClubStatus == "approved" {
+		http.Error(w, `{"error":"You are already a member of a club. Leave it from your profile before registering a new one."}`, http.StatusConflict)
+		return
+	}
 
 	var in clubApplicationInput
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -231,9 +301,22 @@ func ApplyForClub(w http.ResponseWriter, r *http.Request) {
 		go notifyAdminsOfClub(club, user)
 	}
 
+	// They are signed in, so their email is already confirmed: they can start
+	// using the club now. Their token still says "student", so hand back a new
+	// one with the coach role instead of making them sign in again.
+	if _, started := startClubForApplicant(user.ID); !started {
+		http.Error(w, `{"error":"Failed to set up the club"}`, http.StatusInternalServerError)
+		return
+	}
+	token, err := middleware.ReissueToken(r, user.ID, "coach")
+	if err != nil {
+		http.Error(w, `{"error":"Failed to refresh your session"}`, http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]interface{}{"status": "pending", "club": club})
+	json.NewEncoder(w).Encode(map[string]interface{}{"status": "pending", "club": club, "token": token})
 }
 
 // publicClub is all that the club lists people join from reveal about a club.
@@ -304,8 +387,10 @@ func writeClubStatus(w http.ResponseWriter, status string) {
 	json.NewEncoder(w).Encode(map[string]string{"status": status})
 }
 
-// ApproveClub makes a club public and, for a student's application, makes the
-// applicant the coach of it.
+// ApproveClub makes a club public: it joins the club lists and its TV slideshow
+// link starts to work. The applicant is normally the coach already. The one
+// exception is an application made while the role still waited for approval, so
+// a student who is still waiting gets the role now.
 func ApproveClub(w http.ResponseWriter, r *http.Request) {
 	club, ok := loadClubFromPath(w, r)
 	if !ok {
@@ -329,8 +414,8 @@ func ApproveClub(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"Failed to approve club"}`, http.StatusInternalServerError)
 		return
 	}
-	// A coach who created the club is already its member; only a student's
-	// application needs the promotion.
+	// Applicants are made coach as soon as their email is confirmed, so this only
+	// catches a student who applied before that was the rule.
 	if hasApplicant && applicant.Role == "student" {
 		if err := tx.Model(&entity.User{}).Where("id = ?", applicant.ID).Updates(map[string]interface{}{
 			"role":        "coach",
@@ -348,13 +433,15 @@ func ApproveClub(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if hasApplicant && applicant.Email != "" {
-		go email.SendClubDecision(applicant.Email, club.Name, true, getFrontendURL()+"/login")
+		go email.SendClubDecision(applicant.Email, club.Name, true, getFrontendURL()+"/account")
 	}
 	writeClubStatus(w, entity.ClubStatusApproved)
 }
 
-// RejectClub turns an application down. The club stays private and the
-// applicant keeps their ordinary account, so they can apply again.
+// RejectClub turns an application down. The club is never listed and its TV
+// link never opens, but the applicant keeps the club and whatever they have put
+// in it: rejecting is about the public list, not about taking their work away.
+// An admin who wants a spam applicant gone deletes the user from the Users list.
 func RejectClub(w http.ResponseWriter, r *http.Request) {
 	club, ok := loadClubFromPath(w, r)
 	if !ok {

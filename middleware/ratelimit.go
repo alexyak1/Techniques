@@ -69,6 +69,14 @@ func rateAllow(key string, limit int, window time.Duration) (bool, time.Duration
 	return true, 0
 }
 
+// Allow counts one use of key and reports whether it is still within limit uses
+// per window. Handlers use it to cap an action that isn't a request on its own
+// route, such as sending invitation mail. The key should name the action and
+// the actor, for example "invite:42".
+func Allow(key string, limit int, window time.Duration) (bool, time.Duration) {
+	return rateAllow("act:"+key, limit, window)
+}
+
 func tooManyRequests(w http.ResponseWriter, retryAfter time.Duration) {
 	secs := int(math.Ceil(retryAfter.Seconds()))
 	if secs < 1 {

@@ -74,6 +74,26 @@ func GenerateTokenWithDuration(userID uint, role string, duration time.Duration)
 	return token.SignedString(jwtSecret)
 }
 
+// ReissueToken signs a new token for a user whose role just changed, so they
+// don't have to sign in again. It keeps the lifetime the caller's current token
+// has left: someone who ticked "remember me" stays signed in for the 30 days
+// they asked for, instead of being cut back to a day. Only call it on a request
+// that AuthMiddleware has already accepted.
+func ReissueToken(r *http.Request, userID uint, role string) (string, error) {
+	duration := 24 * time.Hour
+	if parts := strings.SplitN(r.Header.Get("Authorization"), " ", 2); len(parts) == 2 {
+		claims := &Claims{}
+		if _, err := jwt.ParseWithClaims(parts[1], claims, func(*jwt.Token) (interface{}, error) {
+			return jwtSecret, nil
+		}); err == nil && claims.ExpiresAt != nil {
+			if left := time.Until(claims.ExpiresAt.Time); left > 0 {
+				duration = left
+			}
+		}
+	}
+	return GenerateTokenWithDuration(userID, role, duration)
+}
+
 func AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
