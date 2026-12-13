@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -53,13 +54,52 @@ func hydrateCompetitionPhotos(photos []entity.CompetitionPhoto) {
 	var comps []entity.Competition
 	database.Connector.Where("id IN (?)", compIDList).Find(&comps)
 	nameByComp := map[uint]string{}
+	dateByComp := map[uint]string{}
 	for _, c := range comps {
 		nameByComp[c.ID] = c.Name
+		dateByComp[c.ID] = c.Date
 	}
 	for i := range photos {
 		photos[i].UploaderName = nameByUser[photos[i].UploadedByID]
 		photos[i].CompetitionName = nameByComp[photos[i].CompetitionID]
+		photos[i].CompetitionDate = dateByComp[photos[i].CompetitionID]
 	}
+}
+
+// competitionStartDate returns the sortable start of a competition's date
+// string. A date is "2026-12-05" or, for a multi-day event, "2026-11-14 -
+// 2026-11-15"; the first 10 characters are the start day either way.
+func competitionStartDate(date string) string {
+	if len(date) > 10 {
+		return date[:10]
+	}
+	return date
+}
+
+// sortPhotosByCompetitionDate orders photos newest competition first, so a
+// photo's place in a slideshow follows the event it belongs to and not when it
+// was uploaded or last edited (cropping uploads a fresh copy, which would
+// otherwise jump to the front).
+//
+// Within one start day an event's photos stay together, ordered by event name,
+// and inside an event the incoming order is kept (callers pass newest upload
+// first). The sort is stable for that reason. Photos whose competition has no
+// date sort last. Call after hydrateCompetitionPhotos.
+//
+// The slideshow client applies the same ordering to photos it polls in later;
+// keep src/utils/photoOrder.js in step with this.
+func sortPhotosByCompetitionDate(photos []entity.CompetitionPhoto) {
+	sort.SliceStable(photos, func(i, j int) bool {
+		a, b := photos[i], photos[j]
+		da, db := competitionStartDate(a.CompetitionDate), competitionStartDate(b.CompetitionDate)
+		if da != db {
+			return da > db
+		}
+		if da != "" && a.CompetitionName != b.CompetitionName {
+			return a.CompetitionName < b.CompetitionName
+		}
+		return false
+	})
 }
 
 // UploadCompetitionPhoto handles POST /user/competitions/{id}/photos
@@ -457,7 +497,8 @@ func UserDeletePhoto(w http.ResponseWriter, r *http.Request) {
 }
 
 // PublicTVShowPhotos handles GET /public/tvshow/{token}/photos[?since_id=N]
-// No auth required. Token identifies the club. Returns approved photos newest first.
+// No auth required. Token identifies the club. Returns approved photos, newest
+// competition first (see sortPhotosByCompetitionDate).
 func PublicTVShowPhotos(w http.ResponseWriter, r *http.Request) {
 	token := mux.Vars(r)["token"]
 	if token == "" {
@@ -482,8 +523,9 @@ func PublicTVShowPhotos(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var photos []entity.CompetitionPhoto
-	q.Order("created_at DESC").Find(&photos)
+	q.Order("created_at DESC, id DESC").Find(&photos)
 	hydrateCompetitionPhotos(photos)
+	sortPhotosByCompetitionDate(photos)
 
 	if photos == nil {
 		photos = []entity.CompetitionPhoto{}

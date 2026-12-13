@@ -1,12 +1,19 @@
 package email
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"log"
+	"mime"
+	"mime/quotedprintable"
+	"net/mail"
 	"net/smtp"
 	"os"
+	"regexp"
+	"strings"
+	"time"
 )
 
 var (
@@ -15,6 +22,7 @@ var (
 	smtpUser     string
 	smtpPassword string
 	fromEmail    string
+	fromName     string
 )
 
 func init() {
@@ -23,6 +31,10 @@ func init() {
 	smtpUser = os.Getenv("SMTP_USER")
 	smtpPassword = os.Getenv("SMTP_PASSWORD")
 	fromEmail = os.Getenv("SMTP_FROM")
+	fromName = os.Getenv("SMTP_FROM_NAME")
+	if fromName == "" {
+		fromName = "JudoQuiz"
+	}
 
 	if smtpHost == "" {
 		smtpHost = "smtp.gmail.com"
@@ -169,21 +181,84 @@ func SendEmail(toEmail, subject, body string) error {
 	return nil
 }
 
+var (
+	reHead  = regexp.MustCompile(`(?is)<head>.*?</head>`)
+	reLink  = regexp.MustCompile(`(?is)<a\s[^>]*href="([^"]+)"[^>]*>(.*?)</a>`)
+	reBreak = regexp.MustCompile(`(?i)</(p|h1|tr|table)>|<br\s*/?>`)
+	reTag   = regexp.MustCompile(`(?s)<[^>]*>`)
+	reBlank = regexp.MustCompile(`\n{3,}`)
+
+	// Only the entities the templates use. html.UnescapeString would also
+	// rewrite things like "&copy=" inside a URL.
+	entities = strings.NewReplacer("&mdash;", "—", "&amp;", "&", "&nbsp;", " ")
+)
+
+// plainText derives a readable text/plain body from the HTML template. Links
+// are kept as "label: url" so the message stays usable without HTML.
+func plainText(h string) string {
+	s := reHead.ReplaceAllString(h, "")
+	s = reLink.ReplaceAllString(s, "${2}: ${1}")
+	s = reBreak.ReplaceAllString(s, "\n")
+	s = reTag.ReplaceAllString(s, "")
+	s = entities.Replace(s)
+
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimSpace(l)
+	}
+	s = reBlank.ReplaceAllString(strings.Join(lines, "\n"), "\n\n")
+	return strings.TrimSpace(s) + "\n"
+}
+
+func writePart(b *bytes.Buffer, boundary, contentType, body string) {
+	fmt.Fprintf(b, "--%s\r\nContent-Type: %s; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n", boundary, contentType)
+	w := quotedprintable.NewWriter(b)
+	w.Write([]byte(body))
+	w.Close()
+	b.WriteString("\r\n")
+}
+
+// buildMessage assembles a multipart/alternative message (text + HTML) with
+// the headers spam filters expect: encoded Subject, Date, Message-ID and a
+// named From. The previous HTML-only message with a raw UTF-8 subject and no
+// Date/Message-ID was landing in Outlook's junk folder.
+func buildMessage(toEmail, subject, htmlBody string) []byte {
+	domain := "localhost"
+	if i := strings.LastIndex(fromEmail, "@"); i >= 0 && i < len(fromEmail)-1 {
+		domain = fromEmail[i+1:]
+	}
+	boundary := "jq-" + GenerateToken()[:24]
+
+	var b bytes.Buffer
+	header := func(k, v string) { fmt.Fprintf(&b, "%s: %s\r\n", k, v) }
+	header("From", (&mail.Address{Name: fromName, Address: fromEmail}).String())
+	header("To", (&mail.Address{Address: toEmail}).String())
+	header("Subject", mime.QEncoding.Encode("utf-8", subject))
+	header("Date", time.Now().Format(time.RFC1123Z))
+	header("Message-ID", fmt.Sprintf("<%s@%s>", GenerateToken()[:32], domain))
+	header("MIME-Version", "1.0")
+	header("Auto-Submitted", "auto-generated")
+	header("Content-Type", fmt.Sprintf(`multipart/alternative; boundary="%s"`, boundary))
+	b.WriteString("\r\n")
+
+	writePart(&b, boundary, "text/plain", plainText(htmlBody))
+	writePart(&b, boundary, "text/html", htmlBody)
+	fmt.Fprintf(&b, "--%s--\r\n", boundary)
+	return b.Bytes()
+}
+
 func sendHTML(toEmail, subject, html string) error {
 	if smtpUser == "" || smtpPassword == "" {
 		log.Printf("EMAIL NOT CONFIGURED - To: %s, Subject: %s", toEmail, subject)
 		return nil
 	}
 
-	msg := fmt.Sprintf(
-		"From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n%s",
-		fromEmail, toEmail, subject, html,
-	)
+	msg := buildMessage(toEmail, subject, html)
 
 	auth := smtp.PlainAuth("", smtpUser, smtpPassword, smtpHost)
 	addr := smtpHost + ":" + smtpPort
 
-	if err := smtp.SendMail(addr, auth, fromEmail, []string{toEmail}, []byte(msg)); err != nil {
+	if err := smtp.SendMail(addr, auth, fromEmail, []string{toEmail}, msg); err != nil {
 		log.Printf("Failed to send email to %s: %v", toEmail, err)
 		return fmt.Errorf("failed to send email")
 	}

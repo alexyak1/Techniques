@@ -107,6 +107,7 @@ type CompetitionPhoto struct {
 	UploadedByID    uint       `json:"uploaded_by_id" gorm:"not null"`
 	UploaderName    string     `json:"uploader_name,omitempty" gorm:"-"`
 	CompetitionName string     `json:"competition_name,omitempty" gorm:"-"`
+	CompetitionDate string     `json:"competition_date,omitempty" gorm:"-"`
 	URL             string     `json:"url" gorm:"not null;size:512"`
 	Status          string     `json:"status" gorm:"not null;size:20;index"`
 	CreatedAt       time.Time  `json:"created_at"`
