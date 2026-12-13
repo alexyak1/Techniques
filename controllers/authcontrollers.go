@@ -105,7 +105,12 @@ func Register(w http.ResponseWriter, r *http.Request) {
 	database.Connector.Create(&vt)
 
 	link := fmt.Sprintf("%s/verify?token=%s", getFrontendURL(), token)
-	email.SendVerificationLink(req.Email, link, "register")
+	if err := email.SendVerificationLink(req.Email, link, "register"); err != nil {
+		// The account exists but unverified, so the user can retry: Register
+		// takes over an unverified account and Resend works for it too.
+		http.Error(w, `{"error":"We couldn't send the verification email. Please try again in a few minutes."}`, http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -241,7 +246,10 @@ func ResendVerification(w http.ResponseWriter, r *http.Request) {
 	database.Connector.Create(&vt)
 
 	link := fmt.Sprintf("%s/verify?token=%s", getFrontendURL(), token)
-	email.SendVerificationLink(req.Email, link, "register")
+	if err := email.SendVerificationLink(req.Email, link, "register"); err != nil {
+		http.Error(w, `{"error":"We couldn't send the verification email. Please try again in a few minutes."}`, http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "Verification email sent"})
