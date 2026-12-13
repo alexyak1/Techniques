@@ -2,10 +2,27 @@ package entity
 
 import "time"
 
+// A club is public only once a JudoQuiz admin has approved it. Clubs that
+// existed before approval was introduced default to approved.
+const (
+	ClubStatusPending  = "pending"
+	ClubStatusApproved = "approved"
+	ClubStatusRejected = "rejected"
+)
+
 type Club struct {
 	ID      uint   `json:"id" gorm:"primary_key;auto_increment"`
 	Name    string `json:"name" gorm:"not null;size:255"`
 	TVToken string `json:"tv_token,omitempty" gorm:"size:64;unique_index"`
+	Status  string `json:"status" gorm:"size:20;default:'approved'"`
+	City    string `json:"city,omitempty" gorm:"size:100"`
+
+	// Application details, shown only to JudoQuiz admins (see
+	// GetClubApplications). They stay out of the JSON so the club object that
+	// members and club lists receive never carries them.
+	Notes       string     `json:"-" gorm:"type:text"`
+	ApplicantID *uint      `json:"-"`
+	AppliedAt   *time.Time `json:"-"`
 }
 
 type User struct {
@@ -23,6 +40,9 @@ type User struct {
 	ClubID       *uint     `json:"club_id,omitempty"`
 	ClubStatus   string    `json:"club_status,omitempty" gorm:"size:20"`
 	Club         *Club     `json:"club,omitempty" gorm:"foreignkey:ClubID"`
+	// The user's own club application while it is pending or was rejected.
+	// Filled in by GetMe, not stored on the user row.
+	ClubApplication *Club  `json:"club_application,omitempty" gorm:"-"`
 	LastLoginAt  *time.Time `json:"last_login_at,omitempty"`
 	LastSeenAt   *time.Time `json:"last_seen_at,omitempty" gorm:"index"`
 	CreatedAt    time.Time `json:"created_at"`

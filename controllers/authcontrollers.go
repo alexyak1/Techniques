@@ -31,12 +31,16 @@ func getFrontendURL() string {
 	return url
 }
 
-// Register creates account (unverified) and sends verification email
+// Register creates account (unverified) and sends verification email.
+// When club_name is present the sign-up is also an application to start that
+// club: the account is an ordinary student account and the club stays pending
+// (see clubapplications.go) until an admin approves it.
 func Register(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
 		Name     string `json:"name"`
+		clubApplicationInput
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
@@ -60,6 +64,14 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	applyingForClub := strings.TrimSpace(req.clubApplicationInput.Name) != ""
+	if applyingForClub {
+		if msg := req.clubApplicationInput.normalize(); msg != "" {
+			http.Error(w, `{"error":"`+msg+`"}`, http.StatusBadRequest)
+			return
+		}
+	}
+
 	var existing entity.User
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
@@ -73,6 +85,14 @@ func Register(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"Email already registered"}`, http.StatusConflict)
 			return
 		}
+		if applyingForClub && existing.Role != "student" {
+			http.Error(w, `{"error":"That email belongs to a coach or admin account. Please sign in instead."}`, http.StatusConflict)
+			return
+		}
+		if applyingForClub && clubNameTaken(req.clubApplicationInput.Name, existing.ID) {
+			http.Error(w, `{"error":"A club with that name already exists"}`, http.StatusConflict)
+			return
+		}
 		// Coach-created or unverified account — take it over, keep existing data (belts, competitions, club)
 		database.Connector.Model(&existing).Updates(map[string]interface{}{
 			"password_hash":  string(hash),
@@ -81,6 +101,10 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		})
 		user = existing
 	} else {
+		if applyingForClub && clubNameTaken(req.clubApplicationInput.Name, 0) {
+			http.Error(w, `{"error":"A club with that name already exists"}`, http.StatusConflict)
+			return
+		}
 		user = entity.User{
 			Email:         req.Email,
 			PasswordHash:  string(hash),
@@ -90,6 +114,15 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := database.Connector.Create(&user).Error; err != nil {
 			http.Error(w, `{"error":"Failed to create user"}`, http.StatusInternalServerError)
+			return
+		}
+	}
+
+	// The admins hear about the club when the email is verified, not now: until
+	// then nobody has shown that the address belongs to the applicant.
+	if applyingForClub {
+		if _, _, err := saveClubApplication(user.ID, req.clubApplicationInput); err != nil {
+			http.Error(w, `{"error":"Failed to save the club application"}`, http.StatusInternalServerError)
 			return
 		}
 	}
@@ -136,6 +169,11 @@ func VerifyEmail(w http.ResponseWriter, r *http.Request) {
 	// Mark token as used
 	database.Connector.Model(&vt).Update("used", true)
 
+	// Several register links can be outstanding for one address; only the first
+	// one to be used is a new verification.
+	var alreadyVerified int
+	database.Connector.Model(&entity.User{}).Where("email = ? AND email_verified = ?", vt.Email, true).Count(&alreadyVerified)
+
 	// Verify the user. This hands back a JWT below, so it counts as a login.
 	now := time.Now()
 	database.Connector.Model(&entity.User{}).Where("email = ?", vt.Email).Updates(map[string]interface{}{
@@ -148,6 +186,16 @@ func VerifyEmail(w http.ResponseWriter, r *http.Request) {
 	var user entity.User
 	database.Connector.Preload("Club").Preload("Belts").Preload("Licenses").Preload("Competitions").Preload("QuizResults").
 		Where("email = ?", vt.Email).First(&user)
+
+	// A club application becomes reviewable now that its email is confirmed.
+	if alreadyVerified == 0 {
+		var pending entity.Club
+		if database.Connector.
+			Where("applicant_id = ? AND status = ?", user.ID, entity.ClubStatusPending).
+			First(&pending).Error == nil {
+			go notifyAdminsOfClub(pending, user)
+		}
+	}
 
 	jwtToken, err := middleware.GenerateToken(user.ID, user.Role)
 	if err != nil {
@@ -492,6 +540,17 @@ func GetMe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"User not found"}`, http.StatusNotFound)
 		return
 	}
+
+	// The role inside a JWT is fixed when the token is issued. After a role
+	// change, such as an approved club application making a student a coach,
+	// the old token would keep being refused by the /coach routes. Having the
+	// client sign in again picks up the new role.
+	if middleware.GetUserRoleFromContext(r) != user.Role {
+		http.Error(w, `{"error":"Your role changed. Please sign in again."}`, http.StatusUnauthorized)
+		return
+	}
+
+	attachClubApplication(&user)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(user)

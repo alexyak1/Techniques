@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/gorilla/mux"
@@ -73,6 +74,9 @@ func cacheMiddleware(next http.Handler) http.Handler {
 }
 
 func main() {
+	if err := middleware.CheckConfig(); err != nil {
+		log.Fatal(err)
+	}
 	initDB()
 	handleRequests()
 }
@@ -135,6 +139,10 @@ func initDB() {
 	// activity stats don't reset to zero when last_seen_at is introduced.
 	database.Connector.Exec("UPDATE users SET last_seen_at = last_login_at WHERE last_seen_at IS NULL AND last_login_at IS NOT NULL")
 
+	// Clubs from before approval existed are public. The column default covers
+	// them when it is added, this covers any row that still came out empty.
+	database.Connector.Exec("UPDATE clubs SET status = 'approved' WHERE status IS NULL OR status = ''")
+
 	// Backfill TV tokens for clubs that don't have one yet
 	var clubsWithoutToken []entity.Club
 	database.Connector.Where("tv_token IS NULL OR tv_token = ''").Find(&clubsWithoutToken)
@@ -169,6 +177,30 @@ func initDB() {
 	}
 }
 
+// noListingFS wraps a http.FileSystem so http.FileServer cannot render a
+// directory index. Opening a directory reports "not found", which the file
+// server turns into a plain 404.
+type noListingFS struct {
+	fs http.FileSystem
+}
+
+func (n noListingFS) Open(name string) (http.File, error) {
+	f, err := n.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		f.Close()
+		return nil, os.ErrNotExist
+	}
+	return f, nil
+}
+
 func handleRequests() {
 	port := os.Getenv("PORT")
 
@@ -183,31 +215,55 @@ func handleRequests() {
 	// Create a new router
 	myRouter := mux.NewRouter().StrictSlash(true)
 
-	// Existing public routes
-	myRouter.HandleFunc("/technique", controllers.CreateTechnique).Methods("POST")
-	myRouter.HandleFunc("/technique/{id}", controllers.DeleteTechniqueById).Methods("DELETE")
-	myRouter.HandleFunc("/technique/{id}", controllers.UpdateTechniqueById).Methods("PUT")
-	myRouter.HandleFunc("/", homePage)
-	myRouter.HandleFunc("/techniques", controllers.GetAllTechniques)
-	myRouter.HandleFunc("/technique/{id}", controllers.GetTechniqueById)
+	// Editing the technique and kata catalogue is admin-only. These routes used
+	// to sit on the public router, so anyone on the internet could create,
+	// change or delete techniques. Keep them registered before the public reads
+	// and keep the reads pinned to GET, so a write can never fall through to a
+	// read handler.
+	catalogueAdmin := myRouter.NewRoute().Subrouter()
+	catalogueAdmin.Use(middleware.AuthMiddleware)
+	catalogueAdmin.Use(middleware.RequireRole("admin"))
+	catalogueAdmin.HandleFunc("/technique", controllers.CreateTechnique).Methods("POST")
+	catalogueAdmin.HandleFunc("/technique/{id}", controllers.DeleteTechniqueById).Methods("DELETE")
+	catalogueAdmin.HandleFunc("/technique/{id}", controllers.UpdateTechniqueById).Methods("PUT")
+	catalogueAdmin.HandleFunc("/kata", controllers.CreateKataTechnique).Methods("POST")
 
-	// Kata techniques routes
-	myRouter.HandleFunc("/kata", controllers.CreateKataTechnique).Methods("POST")
-	myRouter.HandleFunc("/kata", controllers.GetAllKataTechniques)
+	// Public read routes
+	myRouter.HandleFunc("/", homePage)
+	myRouter.HandleFunc("/techniques", controllers.GetAllTechniques).Methods("GET")
+	myRouter.HandleFunc("/technique/{id}", controllers.GetTechniqueById).Methods("GET")
+	myRouter.HandleFunc("/kata", controllers.GetAllKataTechniques).Methods("GET")
 
 	// Public TV slideshow endpoint (no auth, token-gated)
 	myRouter.HandleFunc("/public/tvshow/{token}/photos", controllers.PublicTVShowPhotos).Methods("GET")
 
-	// Public auth routes
-	myRouter.HandleFunc("/auth/register", controllers.Register).Methods("POST")
-	myRouter.HandleFunc("/auth/login", controllers.Login).Methods("POST")
-	myRouter.HandleFunc("/auth/verify-email", controllers.VerifyEmail).Methods("GET")
-	myRouter.HandleFunc("/auth/resend-verification", controllers.ResendVerification).Methods("POST")
-	myRouter.HandleFunc("/auth/confirm-password", controllers.ConfirmPasswordChange).Methods("GET")
-	myRouter.HandleFunc("/auth/forgot-password", controllers.ForgotPassword).Methods("POST")
-	myRouter.HandleFunc("/auth/reset-password", controllers.ResetPassword).Methods("POST")
-	myRouter.HandleFunc("/auth/accept-invite", controllers.AcceptInvite).Methods("POST")
-	myRouter.HandleFunc("/auth/accept-club-invite", controllers.AcceptClubInvite).Methods("GET")
+	// Public auth routes, rate limited (see middleware/ratelimit.go) so they
+	// can't be used to guess passwords or to flood an inbox and our email quota.
+	// Limits are generous enough for a club sharing one wifi address.
+	loginAuth := myRouter.NewRoute().Subrouter()
+	loginAuth.Use(
+		middleware.LimitByIP("login", 60, 15*time.Minute),
+		middleware.LimitByEmail("login", 8, 15*time.Minute, true), // per address and client
+	)
+	loginAuth.HandleFunc("/auth/login", controllers.Login).Methods("POST")
+
+	// These send an email: also cap how often one address can be mailed.
+	mailAuth := myRouter.NewRoute().Subrouter()
+	mailAuth.Use(
+		middleware.LimitByIP("mail", 30, time.Hour),
+		middleware.LimitByEmail("mail", 5, time.Hour, false), // per address, all clients
+	)
+	mailAuth.HandleFunc("/auth/register", controllers.Register).Methods("POST")
+	mailAuth.HandleFunc("/auth/resend-verification", controllers.ResendVerification).Methods("POST")
+	mailAuth.HandleFunc("/auth/forgot-password", controllers.ForgotPassword).Methods("POST")
+
+	tokenAuth := myRouter.NewRoute().Subrouter()
+	tokenAuth.Use(middleware.LimitByIP("token", 60, 15*time.Minute))
+	tokenAuth.HandleFunc("/auth/verify-email", controllers.VerifyEmail).Methods("GET")
+	tokenAuth.HandleFunc("/auth/confirm-password", controllers.ConfirmPasswordChange).Methods("GET")
+	tokenAuth.HandleFunc("/auth/reset-password", controllers.ResetPassword).Methods("POST")
+	tokenAuth.HandleFunc("/auth/accept-invite", controllers.AcceptInvite).Methods("POST")
+	tokenAuth.HandleFunc("/auth/accept-club-invite", controllers.AcceptClubInvite).Methods("GET")
 
 	// Protected routes - any authenticated user
 	protected := myRouter.PathPrefix("").Subrouter()
@@ -216,6 +272,7 @@ func handleRequests() {
 	protected.HandleFunc("/user/clubs", controllers.GetAllClubsForUser).Methods("GET")
 	protected.HandleFunc("/user/join-club", controllers.UserJoinClub).Methods("POST")
 	protected.HandleFunc("/user/leave-club", controllers.UserLeaveClub).Methods("POST")
+	protected.HandleFunc("/user/apply-club", controllers.ApplyForClub).Methods("POST")
 	protected.HandleFunc("/user/club-coaches", controllers.GetMyClubCoaches).Methods("GET")
 	protected.HandleFunc("/user/club-competitions", controllers.GetMyClubCompetitions).Methods("GET")
 	protected.HandleFunc("/user/club-stats", controllers.GetMyClubStats).Methods("GET")
@@ -299,9 +356,14 @@ func handleRequests() {
 	adminRoutes.HandleFunc("/clubs", controllers.GetAllClubs).Methods("GET")
 	adminRoutes.HandleFunc("/clubs", controllers.CreateClub).Methods("POST")
 	adminRoutes.HandleFunc("/clubs/{id}", controllers.DeleteClub).Methods("DELETE")
+	adminRoutes.HandleFunc("/club-applications", controllers.GetClubApplications).Methods("GET")
+	adminRoutes.HandleFunc("/clubs/{id}/approve", controllers.ApproveClub).Methods("PUT")
+	adminRoutes.HandleFunc("/clubs/{id}/reject", controllers.RejectClub).Methods("PUT")
 
-	// Serve uploaded photos
-	myRouter.PathPrefix("/uploads/").Handler(http.StripPrefix("/uploads/", http.FileServer(http.Dir("/app/uploads"))))
+	// Serve uploaded photos. Individual files stay reachable by URL, but the
+	// folder itself must not list every photo (including ones still waiting
+	// for approval).
+	myRouter.PathPrefix("/uploads/").Handler(http.StripPrefix("/uploads/", http.FileServer(noListingFS{http.Dir("/app/uploads")})))
 
 	// CORS configuration
 	c := cors.New(cors.Options{

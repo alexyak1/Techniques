@@ -506,8 +506,10 @@ func PublicTVShowPhotos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A club that hasn't been approved yet has no public page, so its link
+	// answers like one that doesn't exist.
 	var club entity.Club
-	if database.Connector.Where("tv_token = ?", token).First(&club).RecordNotFound() {
+	if database.Connector.Where("tv_token = ? AND status = ?", token, entity.ClubStatusApproved).First(&club).RecordNotFound() {
 		http.Error(w, `{"error":"Unknown TV"}`, http.StatusNotFound)
 		return
 	}

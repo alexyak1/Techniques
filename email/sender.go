@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	stdhtml "html"
 	"log"
 	"mime"
 	"mime/quotedprintable"
@@ -153,6 +154,43 @@ func SendAccountInvite(toEmail, coachName, clubName, link string) error {
 	return sendHTML(toEmail, subject, html)
 }
 
+// esc makes user-supplied text safe to place inside the HTML templates. Club
+// names and notes come from a public sign-up form and are mailed to the admins
+// as JudoQuiz, so they must not be able to inject markup or links.
+func esc(s string) string { return stdhtml.EscapeString(s) }
+
+// SendClubApplication tells a JudoQuiz admin that a club is waiting for review.
+func SendClubApplication(toEmail, clubName, city, notes, applicantName, applicantEmail, reviewLink string) error {
+	subject := "New club awaiting approval: " + clubName
+	body := text(fmt.Sprintf("<strong style=\"color:#fff;\">%s</strong> would like to be listed on JudoQuiz.", esc(clubName)))
+	details := fmt.Sprintf("Contact: %s (%s)", esc(applicantName), esc(applicantEmail))
+	if city != "" {
+		details += "<br>City: " + esc(city)
+	}
+	body += text(details)
+	if notes != "" {
+		body += text("They wrote: " + esc(notes))
+	}
+	body += button("Review application", reviewLink, "") +
+		smallText("The club stays hidden, and its applicant has no coach access, until you approve it.")
+	return sendHTML(toEmail, subject, emailTemplate("Club awaiting approval", body))
+}
+
+// SendClubDecision tells the applicant how their club application went.
+func SendClubDecision(toEmail, clubName string, approved bool, loginLink string) error {
+	if approved {
+		subject := fmt.Sprintf("%s is approved — JudoQuiz", clubName)
+		body := text(fmt.Sprintf("Good news: <strong style=\"color:#fff;\">%s</strong> has been approved on JudoQuiz.", esc(clubName))) +
+			text("You are now the coach of the club. Sign in to add your students and events.") +
+			button("Sign in", loginLink, "")
+		return sendHTML(toEmail, subject, emailTemplate("Your club is approved", body))
+	}
+	subject := "Your club application — JudoQuiz"
+	body := text(fmt.Sprintf("We couldn't approve <strong style=\"color:#fff;\">%s</strong> on JudoQuiz this time.", esc(clubName))) +
+		text("If you think this is a mistake, or you'd like to apply again with more details, just reply to this email.")
+	return sendHTML(toEmail, subject, emailTemplate("Club application", body))
+}
+
 func SendNotification(toEmail, subject, body string) error {
 	html := emailTemplate("JudoQuiz Notification", text(body))
 	return sendHTML(toEmail, subject, html)
@@ -190,7 +228,11 @@ var (
 
 	// Only the entities the templates use. html.UnescapeString would also
 	// rewrite things like "&copy=" inside a URL.
-	entities = strings.NewReplacer("&mdash;", "—", "&amp;", "&", "&nbsp;", " ")
+	entities = strings.NewReplacer(
+		"&mdash;", "—", "&amp;", "&", "&nbsp;", " ",
+		// What html.EscapeString emits, for user-supplied club names and notes.
+		"&lt;", "<", "&gt;", ">", "&#34;", `"`, "&#39;", "'",
+	)
 )
 
 // plainText derives a readable text/plain body from the HTML template. Links

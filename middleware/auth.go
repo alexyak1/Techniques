@@ -2,7 +2,9 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"main/database"
 	"main/entity"
 	"net/http"
@@ -23,12 +25,29 @@ const (
 
 var jwtSecret []byte
 
+// devFallbackSecret is the value this package used to fall back to silently
+// when JWT_SECRET was unset. It is public in the source, so a server running
+// with it lets anyone mint an admin token.
+const devFallbackSecret = "judo-dev-secret-change-in-production"
+
 func init() {
-	secret := os.Getenv("JWT_SECRET")
-	if secret == "" {
-		secret = "judo-dev-secret-change-in-production"
+	jwtSecret = []byte(os.Getenv("JWT_SECRET"))
+}
+
+// CheckConfig must be called at startup. It refuses to run without a real
+// signing secret instead of quietly using a guessable one. It is not done in
+// init() so tests that import this package keep working without JWT_SECRET.
+func CheckConfig() error {
+	if len(jwtSecret) == 0 {
+		return errors.New("JWT_SECRET is not set; refusing to start (tokens would be signed with no secret)")
 	}
-	jwtSecret = []byte(secret)
+	if string(jwtSecret) == devFallbackSecret {
+		return errors.New("JWT_SECRET is the public development default; refusing to start")
+	}
+	if len(jwtSecret) < 32 {
+		log.Printf("WARNING: JWT_SECRET is only %d characters; use at least 32 random characters", len(jwtSecret))
+	}
+	return nil
 }
 
 type Claims struct {

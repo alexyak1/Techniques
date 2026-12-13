@@ -1,0 +1,11 @@
+# The Dockerfile does `ADD . /app`, so anything not listed here is baked into the
+# image layers for good. Keep secrets, history and database dumps out of it.
+# The app gets its settings from environment variables set by docker compose,
+# never from a file in the image, and compose reads .env itself on the host.
+.env
+.env.*
+.git
+.github
+backups
+**/*.sql
+*.bak

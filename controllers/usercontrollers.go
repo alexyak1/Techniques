@@ -19,13 +19,7 @@ import (
 )
 
 func GetAllClubsForUser(w http.ResponseWriter, r *http.Request) {
-	var clubs []entity.Club
-	database.Connector.Find(&clubs)
-	if clubs == nil {
-		clubs = []entity.Club{}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(clubs)
+	writeApprovedClubs(w)
 }
 
 func UserJoinClub(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +33,11 @@ func UserJoinClub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
+
+	if !clubIsApproved(req.ClubID) {
+		http.Error(w, `{"error":"Club not found"}`, http.StatusNotFound)
+		return
+	}
 
 	database.Connector.Model(&entity.User{}).Where("id = ?", userID).Updates(map[string]interface{}{
 		"club_id":     req.ClubID,
@@ -264,6 +263,9 @@ func DeleteLicense(w http.ResponseWriter, r *http.Request) {
 
 func CoachAddLicense(w http.ResponseWriter, r *http.Request) {
 	targetID, _ := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
+	if !requireManageUser(w, r, uint(targetID)) {
+		return
+	}
 	var lic entity.License
 	if err := json.NewDecoder(r.Body).Decode(&lic); err != nil {
 		http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
@@ -284,6 +286,9 @@ func CoachAddLicense(w http.ResponseWriter, r *http.Request) {
 func CoachDeleteLicense(w http.ResponseWriter, r *http.Request) {
 	targetID, _ := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	licID, _ := strconv.ParseUint(mux.Vars(r)["licId"], 10, 64)
+	if !requireManageUser(w, r, uint(targetID)) {
+		return
+	}
 	database.Connector.Where("id = ? AND user_id = ?", licID, targetID).Delete(&entity.License{})
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -714,6 +719,12 @@ func CreateCoachCompetition(w http.ResponseWriter, r *http.Request) {
 		req.StudentIDs = []uint{coachID}
 	}
 
+	for _, sid := range req.StudentIDs {
+		if !requireManageUser(w, r, sid) {
+			return
+		}
+	}
+
 	clubID := getCoachClubID(coachID)
 
 	var created []entity.Competition
@@ -742,6 +753,9 @@ func UpdateCompetitionCategory(w http.ResponseWriter, r *http.Request) {
 	compID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	if err != nil {
 		http.Error(w, `{"error":"Invalid competition ID"}`, http.StatusBadRequest)
+		return
+	}
+	if !requireManageCompetition(w, r, uint(compID)) {
 		return
 	}
 
@@ -779,6 +793,9 @@ func UpdateCompetitionEvent(w http.ResponseWriter, r *http.Request) {
 
 	coachID := middleware.GetUserIDFromContext(r)
 	clubID := getCoachClubID(coachID)
+	if !requireClubForEvents(w, r, clubID) {
+		return
+	}
 
 	updates := map[string]interface{}{}
 	if req.Name != "" {
@@ -805,6 +822,9 @@ func DeleteCompetitionEntry(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"Invalid competition ID"}`, http.StatusBadRequest)
 		return
 	}
+	if !requireManageCompetition(w, r, uint(compID)) {
+		return
+	}
 
 	// Check if this is the last participant — if so, keep as empty placeholder
 	var comp entity.Competition
@@ -826,6 +846,9 @@ func DeleteCompetitionEntry(w http.ResponseWriter, r *http.Request) {
 func DeleteCompetitionEvent(w http.ResponseWriter, r *http.Request) {
 	coachID := middleware.GetUserIDFromContext(r)
 	clubID := getCoachClubID(coachID)
+	if !requireClubForEvents(w, r, clubID) {
+		return
+	}
 
 	var req struct {
 		Name string `json:"name"`
@@ -850,6 +873,9 @@ func DeleteCompetitionEvent(w http.ResponseWriter, r *http.Request) {
 func RestoreCompetitionEvent(w http.ResponseWriter, r *http.Request) {
 	coachID := middleware.GetUserIDFromContext(r)
 	clubID := getCoachClubID(coachID)
+	if !requireClubForEvents(w, r, clubID) {
+		return
+	}
 
 	var req struct {
 		Name string `json:"name"`
@@ -873,6 +899,9 @@ func RestoreCompetitionEvent(w http.ResponseWriter, r *http.Request) {
 
 func UpdateCompetitionWeightClass(w http.ResponseWriter, r *http.Request) {
 	compID, _ := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
+	if !requireManageCompetition(w, r, uint(compID)) {
+		return
+	}
 	var req struct {
 		WeightClass string `json:"weight_class"`
 	}
@@ -887,6 +916,9 @@ func UpdateCompetitionResult(w http.ResponseWriter, r *http.Request) {
 	compID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	if err != nil {
 		http.Error(w, `{"error":"Invalid competition ID"}`, http.StatusBadRequest)
+		return
+	}
+	if !requireManageCompetition(w, r, uint(compID)) {
 		return
 	}
 
@@ -942,6 +974,12 @@ func GetAvailableStudents(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r)
 	clubID := getCoachClubID(userID)
 
+	if clubID == nil && middleware.GetUserRoleFromContext(r) != "admin" {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]entity.User{})
+		return
+	}
+
 	var students []entity.User
 	query := database.Connector.Where("role = ?", "student")
 	if clubID != nil {
@@ -971,6 +1009,7 @@ func GetAvailableStudents(w http.ResponseWriter, r *http.Request) {
 
 func CoachCreateStudent(w http.ResponseWriter, r *http.Request) {
 	coachID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
 
 	var req struct {
 		Name        string `json:"name"`
@@ -991,10 +1030,21 @@ func CoachCreateStudent(w http.ResponseWriter, r *http.Request) {
 	// Determine club: explicit > new club > coach's club
 	var clubID *uint
 	if req.NewClubName != "" {
-		club := entity.Club{Name: req.NewClubName}
+		// Same rule as every other new club: private until an admin approves it.
+		now := time.Now()
+		club := newClubRecord(req.NewClubName, entity.ClubStatusPending)
+		club.ApplicantID = &coachID
+		club.AppliedAt = &now
 		database.Connector.Create(&club)
 		clubID = &club.ID
+		var coach entity.User
+		database.Connector.First(&coach, coachID)
+		go notifyAdminsOfClub(club, coach)
 	} else if req.ClubID != nil {
+		if own := getCoachClubID(coachID); role != "admin" && (own == nil || *own != *req.ClubID) {
+			http.Error(w, `{"error":"You can only add students to your own club"}`, http.StatusForbidden)
+			return
+		}
 		clubID = req.ClubID
 	} else {
 		clubID = getCoachClubID(coachID)
@@ -1031,6 +1081,15 @@ func CoachAddStudent(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
+	if middleware.GetUserRoleFromContext(r) != "admin" {
+		var target entity.User
+		if database.Connector.First(&target, req.StudentID).Error != nil ||
+			target.Role != "student" || !sameClub(getCoachClubID(coachID), &target) {
+			http.Error(w, `{"error":"You can only add students from your own club"}`, http.StatusForbidden)
+			return
+		}
+	}
+
 	cs := entity.CoachStudent{CoachID: coachID, StudentID: req.StudentID}
 	if err := database.Connector.Create(&cs).Error; err != nil {
 		http.Error(w, `{"error":"Failed to add student"}`, http.StatusInternalServerError)
@@ -1048,6 +1107,15 @@ func CoachRemoveStudent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, `{"error":"Invalid student ID"}`, http.StatusBadRequest)
 		return
+	}
+
+	if middleware.GetUserRoleFromContext(r) != "admin" {
+		var target entity.User
+		if database.Connector.First(&target, studentID).Error != nil ||
+			target.Role == "admin" || !sameClub(getCoachClubID(coachID), &target) {
+			http.Error(w, `{"error":"You can only remove students from your own club"}`, http.StatusForbidden)
+			return
+		}
 	}
 
 	// Remove coach-student association
@@ -1137,6 +1205,9 @@ func CoachAddBelt(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"Invalid student ID"}`, http.StatusBadRequest)
 		return
 	}
+	if !requireManageUser(w, r, uint(studentID)) {
+		return
+	}
 
 	var belt entity.Belt
 	if err := json.NewDecoder(r.Body).Decode(&belt); err != nil {
@@ -1177,6 +1248,9 @@ func CoachAddBelt(w http.ResponseWriter, r *http.Request) {
 func CoachUpdateBelt(w http.ResponseWriter, r *http.Request) {
 	studentID, _ := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	beltID, _ := strconv.ParseUint(mux.Vars(r)["beltId"], 10, 64)
+	if !requireManageUser(w, r, uint(studentID)) {
+		return
+	}
 
 	var existing entity.Belt
 	if err := database.Connector.Where("id = ? AND user_id = ?", beltID, studentID).First(&existing).Error; err != nil {
@@ -1226,6 +1300,9 @@ func CoachUpdateBelt(w http.ResponseWriter, r *http.Request) {
 func CoachDeleteBelt(w http.ResponseWriter, r *http.Request) {
 	studentID, _ := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	beltID, _ := strconv.ParseUint(mux.Vars(r)["beltId"], 10, 64)
+	if !requireManageUser(w, r, uint(studentID)) {
+		return
+	}
 
 	result := database.Connector.Where("id = ? AND user_id = ?", beltID, studentID).Delete(&entity.Belt{})
 	if result.RowsAffected == 0 {
@@ -1239,6 +1316,9 @@ func CoachAddCompetition(w http.ResponseWriter, r *http.Request) {
 	studentID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	if err != nil {
 		http.Error(w, `{"error":"Invalid student ID"}`, http.StatusBadRequest)
+		return
+	}
+	if !requireManageUser(w, r, uint(studentID)) {
 		return
 	}
 
@@ -1275,6 +1355,9 @@ func CoachAddCompetition(w http.ResponseWriter, r *http.Request) {
 func CoachDeleteCompetition(w http.ResponseWriter, r *http.Request) {
 	studentID, _ := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	compID, _ := strconv.ParseUint(mux.Vars(r)["compId"], 10, 64)
+	if !requireManageUser(w, r, uint(studentID)) {
+		return
+	}
 
 	result := database.Connector.Where("id = ? AND user_id = ?", compID, studentID).Delete(&entity.Competition{})
 	if result.RowsAffected == 0 {
@@ -1288,6 +1371,9 @@ func CoachUpdateStudentProfile(w http.ResponseWriter, r *http.Request) {
 	studentID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	if err != nil {
 		http.Error(w, `{"error":"Invalid student ID"}`, http.StatusBadRequest)
+		return
+	}
+	if !requireManageUser(w, r, uint(studentID)) {
 		return
 	}
 
@@ -1342,6 +1428,9 @@ func InviteStudent(w http.ResponseWriter, r *http.Request) {
 	studentID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
 	if err != nil {
 		http.Error(w, `{"error":"Invalid student ID"}`, http.StatusBadRequest)
+		return
+	}
+	if !requireManageUser(w, r, uint(studentID)) {
 		return
 	}
 
@@ -1686,6 +1775,12 @@ func GetCoachProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if middleware.GetUserRoleFromContext(r) != "admin" &&
+		(coach.Role != "coach" || !sameClub(getCoachClubID(middleware.GetUserIDFromContext(r)), &coach)) {
+		http.Error(w, `{"error":"Not authorized for this coach"}`, http.StatusForbidden)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(coach)
 }
@@ -1693,17 +1788,12 @@ func GetCoachProfile(w http.ResponseWriter, r *http.Request) {
 // Club management (coach)
 
 func GetAllClubsPublic(w http.ResponseWriter, r *http.Request) {
-	var clubs []entity.Club
-	database.Connector.Find(&clubs)
-	if clubs == nil {
-		clubs = []entity.Club{}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(clubs)
+	writeApprovedClubs(w)
 }
 
 func CoachCreateClub(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r)
+	role := middleware.GetUserRoleFromContext(r)
 
 	var req struct {
 		Name string `json:"name"`
@@ -1719,7 +1809,18 @@ func CoachCreateClub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	club := entity.Club{Name: req.Name}
+	// The coach can start using the club straight away, but it isn't listed
+	// publicly until a JudoQuiz admin approves it. Admins skip that step.
+	status := entity.ClubStatusPending
+	if role == "admin" {
+		status = entity.ClubStatusApproved
+	}
+	club := newClubRecord(req.Name, status)
+	if status == entity.ClubStatusPending {
+		now := time.Now()
+		club.ApplicantID = &userID
+		club.AppliedAt = &now
+	}
 	if err := database.Connector.Create(&club).Error; err != nil {
 		http.Error(w, `{"error":"Failed to create club"}`, http.StatusInternalServerError)
 		return
@@ -1730,6 +1831,12 @@ func CoachCreateClub(w http.ResponseWriter, r *http.Request) {
 		"club_id":     club.ID,
 		"club_status": "approved",
 	})
+
+	if status == entity.ClubStatusPending {
+		var creator entity.User
+		database.Connector.First(&creator, userID)
+		go notifyAdminsOfClub(club, creator)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -1747,6 +1854,11 @@ func CoachJoinClub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
+
+	if !clubIsApproved(req.ClubID) {
+		http.Error(w, `{"error":"Club not found"}`, http.StatusNotFound)
+		return
+	}
 
 	database.Connector.Model(&entity.User{}).Where("id = ?", userID).Updates(map[string]interface{}{
 		"club_id":     req.ClubID,
@@ -1868,6 +1980,9 @@ func CreateClub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only the name comes from the request. The admin is the one who approves
+	// clubs, so this one is public from the start.
+	club = newClubRecord(club.Name, entity.ClubStatusApproved)
 	if err := database.Connector.Create(&club).Error; err != nil {
 		http.Error(w, `{"error":"Failed to create club"}`, http.StatusInternalServerError)
 		return
