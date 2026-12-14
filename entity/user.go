@@ -57,6 +57,10 @@ type Belt struct {
 	ID             uint   `json:"id" gorm:"primary_key;auto_increment"`
 	UserID         uint   `json:"user_id" gorm:"not null"`
 	Color          string `json:"color" gorm:"not null;size:20"`
+	// Which dan a black belt is (1 = shodan). 0 means not stated, and is always
+	// 0 on every other colour. Each dan grade is its own belt row with its own
+	// graduation date, which is what the time to the next dan is counted from.
+	Dan            int    `json:"dan,omitempty" gorm:"not null;default:0"`
 	GraduationDate string `json:"graduation_date" gorm:"not null;size:10"`
 	ExaminerID     *uint  `json:"examiner_id,omitempty"`
 	ExaminerName   string `json:"examiner_name,omitempty" gorm:"size:255"`

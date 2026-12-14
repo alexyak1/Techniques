@@ -391,6 +391,42 @@ func UploadPhoto(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"photo_url": photoURL})
 }
 
+// The highest dan the app records. SJF's own rules cover 1-6 dan; 7-10 dan are
+// awarded by EJU/IJF.
+const maxDan = 10
+
+// cleanNewBeltDan makes a new belt's dan number consistent: it only means
+// something on a black belt, so any other colour carries 0. It reports false
+// when the number is out of range.
+func cleanNewBeltDan(belt *entity.Belt) bool {
+	if belt.Color != "black" {
+		belt.Dan = 0
+		return true
+	}
+	return belt.Dan >= 0 && belt.Dan <= maxDan
+}
+
+// applyBeltDan puts the dan number into the column updates of an existing belt.
+// Changing a belt away from black resets it to 0, and an absent number leaves
+// a black belt's dan as it was. It reports false when the number is out of range.
+func applyBeltDan(updates map[string]interface{}, existing entity.Belt, newColor string, requested *int) bool {
+	color := existing.Color
+	if newColor != "" {
+		color = newColor
+	}
+	if color != "black" {
+		updates["dan"] = 0
+		return true
+	}
+	if requested != nil {
+		if *requested < 0 || *requested > maxDan {
+			return false
+		}
+		updates["dan"] = *requested
+	}
+	return true
+}
+
 func AddBelt(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r)
 
@@ -403,6 +439,11 @@ func AddBelt(w http.ResponseWriter, r *http.Request) {
 
 	if belt.Color == "" || belt.GraduationDate == "" {
 		http.Error(w, `{"error":"Color and graduation_date are required"}`, http.StatusBadRequest)
+		return
+	}
+
+	if !cleanNewBeltDan(&belt) {
+		http.Error(w, `{"error":"Invalid dan"}`, http.StatusBadRequest)
 		return
 	}
 
@@ -440,6 +481,7 @@ func UpdateBelt(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		Color          string `json:"color"`
+		Dan            *int   `json:"dan"`
 		GraduationDate string `json:"graduation_date"`
 		ExaminerID     *uint  `json:"examiner_id"`
 		ExaminerName   string `json:"examiner_name"`
@@ -451,6 +493,10 @@ func UpdateBelt(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
 	updates := map[string]interface{}{}
+	if !applyBeltDan(updates, existing, req.Color, req.Dan) {
+		http.Error(w, `{"error":"Invalid dan"}`, http.StatusBadRequest)
+		return
+	}
 	if req.Color != "" {
 		updates["color"] = req.Color
 	}
@@ -1302,6 +1348,11 @@ func CoachAddBelt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !cleanNewBeltDan(&belt) {
+		http.Error(w, `{"error":"Invalid dan"}`, http.StatusBadRequest)
+		return
+	}
+
 	belt.UserID = uint(studentID)
 
 	// Default examiner to current coach if not specified and no custom name
@@ -1341,6 +1392,7 @@ func CoachUpdateBelt(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		Color          string `json:"color"`
+		Dan            *int   `json:"dan"`
 		GraduationDate string `json:"graduation_date"`
 		ExaminerID     *uint  `json:"examiner_id"`
 		ExaminerName   string `json:"examiner_name"`
@@ -1352,6 +1404,10 @@ func CoachUpdateBelt(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
 	updates := map[string]interface{}{}
+	if !applyBeltDan(updates, existing, req.Color, req.Dan) {
+		http.Error(w, `{"error":"Invalid dan"}`, http.StatusBadRequest)
+		return
+	}
 	if req.Color != "" {
 		updates["color"] = req.Color
 	}
