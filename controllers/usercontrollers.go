@@ -24,6 +24,10 @@ func GetAllClubsForUser(w http.ResponseWriter, r *http.Request) {
 
 func UserJoinClub(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r)
+	if middleware.GetUserRoleFromContext(r) == "admin" {
+		http.Error(w, `{"error":"Admins run JudoQuiz and don't belong to a club"}`, http.StatusForbidden)
+		return
+	}
 
 	var req struct {
 		ClubID uint `json:"club_id"`
@@ -602,11 +606,21 @@ func GetClubCompetitions(w http.ResponseWriter, r *http.Request) {
 	var comps []CompetitionWithUser
 
 	if role == "admin" {
+		// Every club's events, or one club's when the admin narrowed the list
+		// with ?club_id=. An older row with no club of its own counts for the
+		// club of the person it belongs to.
+		where := ""
+		args := []interface{}{}
+		if id, ok := adminClubFilter(r); ok {
+			where = "WHERE COALESCE(c.club_id, u.club_id) = ?"
+			args = append(args, id)
+		}
 		database.Connector.Raw(`
 			SELECT c.*, COALESCE(u.name, '') as user_name, COALESCE(u.gender, '') as user_gender FROM competitions c
 			LEFT JOIN users u ON c.user_id = u.id
+			`+where+`
 			ORDER BY c.date DESC, c.name
-		`).Scan(&comps)
+		`, args...).Scan(&comps)
 	} else {
 		clubID := getCoachClubID(userID)
 		if clubID != nil {
@@ -649,6 +663,10 @@ func GetClubStats(w http.ResponseWriter, r *http.Request) {
 
 	if role == "admin" {
 		query = "SELECT * FROM competitions WHERE 1=1"
+		if id, ok := adminClubFilter(r); ok {
+			query += " AND club_id = ?"
+			args = append(args, id)
+		}
 	} else {
 		clubID := getCoachClubID(userID)
 		if clubID == nil {
@@ -702,6 +720,7 @@ func CreateCoachCompetition(w http.ResponseWriter, r *http.Request) {
 		StudentIDs []uint `json:"student_ids"`
 		Category   string `json:"category"`
 		ClubOnly   bool   `json:"club_only"`
+		ClubID     *uint  `json:"club_id"` // admins only: the club the event belongs to
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
@@ -714,24 +733,51 @@ func CreateCoachCompetition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If no participants, add the coach so the event exists and can be expanded to add people
+	isAdmin := middleware.GetUserRoleFromContext(r) == "admin"
+
+	// If no participants, add the coach so the event exists and can be expanded to
+	// add people. An admin belongs to no club, so the empty event is the club's
+	// (and has no participant until someone is added).
 	if len(req.StudentIDs) == 0 {
-		req.StudentIDs = []uint{coachID}
+		if isAdmin {
+			if req.ClubID == nil {
+				http.Error(w, `{"error":"Choose a club for the event"}`, http.StatusBadRequest)
+				return
+			}
+			req.StudentIDs = []uint{0}
+		} else {
+			req.StudentIDs = []uint{coachID}
+		}
 	}
 
 	for _, sid := range req.StudentIDs {
-		if !requireManageUser(w, r, sid) {
+		if sid != 0 && !requireManageUser(w, r, sid) {
 			return
 		}
 	}
 
-	clubID := getCoachClubID(coachID)
+	// A coach's events belong to their club. An admin's belong to the club they
+	// named, or else to each participant's own club.
+	ownClub := getCoachClubID(coachID)
+	clubFor := func(sid uint) *uint {
+		if !isAdmin {
+			return ownClub
+		}
+		if req.ClubID != nil {
+			return req.ClubID
+		}
+		var person entity.User
+		if sid != 0 && database.Connector.First(&person, sid).Error == nil {
+			return person.ClubID
+		}
+		return nil
+	}
 
 	var created []entity.Competition
 	for _, sid := range req.StudentIDs {
 		comp := entity.Competition{
 			UserID:   sid,
-			ClubID:   clubID,
+			ClubID:   clubFor(sid),
 			Name:     req.Name,
 			Date:     req.Date,
 			Link:     req.Link,
@@ -784,6 +830,7 @@ func UpdateCompetitionEvent(w http.ResponseWriter, r *http.Request) {
 		Name    string `json:"name"`
 		Date    string `json:"date"`
 		Link    string `json:"link"`
+		ClubID  *uint  `json:"club_id"` // admins only: which club's event
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
@@ -791,8 +838,7 @@ func UpdateCompetitionEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
-	coachID := middleware.GetUserIDFromContext(r)
-	clubID := getCoachClubID(coachID)
+	clubID := eventClub(r, req.ClubID)
 	if !requireClubForEvents(w, r, clubID) {
 		return
 	}
@@ -844,21 +890,21 @@ func DeleteCompetitionEntry(w http.ResponseWriter, r *http.Request) {
 }
 
 func DeleteCompetitionEvent(w http.ResponseWriter, r *http.Request) {
-	coachID := middleware.GetUserIDFromContext(r)
-	clubID := getCoachClubID(coachID)
-	if !requireClubForEvents(w, r, clubID) {
-		return
-	}
-
 	var req struct {
-		Name string `json:"name"`
-		Date string `json:"date"`
+		Name   string `json:"name"`
+		Date   string `json:"date"`
+		ClubID *uint  `json:"club_id"` // admins only: which club's event
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
 		return
 	}
 	defer r.Body.Close()
+
+	clubID := eventClub(r, req.ClubID)
+	if !requireClubForEvents(w, r, clubID) {
+		return
+	}
 
 	query := database.Connector.Model(&entity.Competition{}).Where("name = ? AND date = ?", req.Name, req.Date)
 	if clubID != nil {
@@ -871,21 +917,21 @@ func DeleteCompetitionEvent(w http.ResponseWriter, r *http.Request) {
 }
 
 func RestoreCompetitionEvent(w http.ResponseWriter, r *http.Request) {
-	coachID := middleware.GetUserIDFromContext(r)
-	clubID := getCoachClubID(coachID)
-	if !requireClubForEvents(w, r, clubID) {
-		return
-	}
-
 	var req struct {
-		Name string `json:"name"`
-		Date string `json:"date"`
+		Name   string `json:"name"`
+		Date   string `json:"date"`
+		ClubID *uint  `json:"club_id"` // admins only: which club's event
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
 		return
 	}
 	defer r.Body.Close()
+
+	clubID := eventClub(r, req.ClubID)
+	if !requireClubForEvents(w, r, clubID) {
+		return
+	}
 
 	query := database.Connector.Model(&entity.Competition{}).Where("name = ? AND date = ?", req.Name, req.Date)
 	if clubID != nil {
@@ -1066,6 +1112,21 @@ func CoachCreateStudent(w http.ResponseWriter, r *http.Request) {
 		clubID = getCoachClubID(coachID)
 	}
 
+	// An admin belongs to no club, so there is nothing to default to: the student
+	// has to be put into a club that exists.
+	if role == "admin" {
+		if clubID == nil {
+			http.Error(w, `{"error":"Choose a club for the student"}`, http.StatusBadRequest)
+			return
+		}
+		var n int
+		database.Connector.Model(&entity.Club{}).Where("id = ?", *clubID).Count(&n)
+		if n == 0 {
+			http.Error(w, `{"error":"Club not found"}`, http.StatusNotFound)
+			return
+		}
+	}
+
 	student := entity.User{
 		Name:   req.Name,
 		Role:   "student",
@@ -1153,8 +1214,12 @@ func GetStudents(w http.ResponseWriter, r *http.Request) {
 	var students []entity.User
 
 	if role == "admin" {
-		database.Connector.Where("role = ?", "student").
-			Preload("Belts").Preload("Licenses").Preload("Competitions").Preload("QuizResults").Preload("Club").
+		// Every student, or one club's with ?club_id=.
+		q := database.Connector.Where("role = ?", "student")
+		if id, ok := adminClubFilter(r); ok {
+			q = q.Where("club_id = ?", id)
+		}
+		q.Preload("Belts").Preload("Licenses").Preload("Competitions").Preload("QuizResults").Preload("Club").
 			Find(&students)
 	} else {
 		// Coach: get students in same club
@@ -1594,10 +1659,9 @@ func AdminDashboard(w http.ResponseWriter, r *http.Request) {
 }
 
 func AdminCreateCoach(w http.ResponseWriter, r *http.Request) {
-	adminID := middleware.GetUserIDFromContext(r)
-
 	var req struct {
-		Name string `json:"name"`
+		Name   string `json:"name"`
+		ClubID *uint  `json:"club_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
@@ -1610,14 +1674,22 @@ func AdminCreateCoach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get admin's club
-	var admin entity.User
-	database.Connector.First(&admin, adminID)
+	// An admin belongs to no club, so the coach's club has to be named.
+	if req.ClubID == nil {
+		http.Error(w, `{"error":"Choose a club for the coach"}`, http.StatusBadRequest)
+		return
+	}
+	var n int
+	database.Connector.Model(&entity.Club{}).Where("id = ?", *req.ClubID).Count(&n)
+	if n == 0 {
+		http.Error(w, `{"error":"Club not found"}`, http.StatusNotFound)
+		return
+	}
 
 	coach := entity.User{
 		Name:          req.Name,
 		Role:          "coach",
-		ClubID:        admin.ClubID,
+		ClubID:        req.ClubID,
 		ClubStatus:    "approved",
 		EmailVerified: true,
 	}
@@ -1661,7 +1733,13 @@ func UpdateUserRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := database.Connector.Model(&entity.User{}).Where("id = ?", targetID).Update("role", req.Role).Error; err != nil {
+	updates := map[string]interface{}{"role": req.Role}
+	if req.Role == "admin" {
+		// An admin runs JudoQuiz and belongs to no club.
+		updates["club_id"] = nil
+		updates["club_status"] = ""
+	}
+	if err := database.Connector.Model(&entity.User{}).Where("id = ?", targetID).Updates(updates).Error; err != nil {
 		http.Error(w, `{"error":"Failed to update role"}`, http.StatusInternalServerError)
 		return
 	}
@@ -1772,18 +1850,38 @@ func RemoveStudentFromCoach(w http.ResponseWriter, r *http.Request) {
 func GetClubCoaches(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r)
 	role := middleware.GetUserRoleFromContext(r)
-	clubID := getCoachClubID(userID)
 
 	var coaches []entity.User
-	if clubID != nil {
-		if role == "admin" {
-			database.Connector.Where("club_id = ? AND club_status = ? AND (role = ? OR role = ?)", *clubID, "approved", "coach", "admin").
-				Preload("Belts").Preload("Licenses").Preload("Competitions").Preload("Club").Find(&coaches)
-		} else {
-			database.Connector.Where("club_id = ? AND club_status = ? AND role = ?", *clubID, "approved", "coach").
-				Preload("Belts").Preload("Licenses").Preload("Competitions").Preload("Club").Find(&coaches)
+	if role == "admin" {
+		// An admin belongs to no club: every club's coaches, or one club's with
+		// ?club_id=.
+		q := database.Connector.Where("role = ? AND club_id IS NOT NULL AND club_status = ?", "coach", "approved")
+		if id, ok := adminClubFilter(r); ok {
+			q = q.Where("club_id = ?", id)
 		}
+		q.Preload("Belts").Preload("Licenses").Preload("Competitions").Preload("Club").Find(&coaches)
+	} else if clubID := getCoachClubID(userID); clubID != nil {
+		database.Connector.Where("club_id = ? AND club_status = ? AND role = ?", *clubID, "approved", "coach").
+			Preload("Belts").Preload("Licenses").Preload("Competitions").Preload("Club").Find(&coaches)
 	}
+	if coaches == nil {
+		coaches = []entity.User{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(coaches)
+}
+
+// GetAllCoaches lists every coach with their club, for the admin's Coaches tab,
+// which groups them by club. Admins are not listed: they run JudoQuiz and belong
+// to no club, and a club's own admins are its coaches. People whose request to
+// join a club is still waiting are left out too; they show up under the join
+// requests instead. GetClubCoaches is the per-club version.
+func GetAllCoaches(w http.ResponseWriter, r *http.Request) {
+	var coaches []entity.User
+	database.Connector.
+		Where("role = ? AND (club_id IS NULL OR COALESCE(club_status, '') <> ?)", "coach", "pending").
+		Preload("Club").Order("name").Find(&coaches)
 	if coaches == nil {
 		coaches = []entity.User{}
 	}
@@ -1858,11 +1956,13 @@ func CoachCreateClub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Auto-assign and approve the creator
-	database.Connector.Model(&entity.User{}).Where("id = ?", userID).Updates(map[string]interface{}{
-		"club_id":     club.ID,
-		"club_status": "approved",
-	})
+	// Auto-assign and approve the creator. An admin runs JudoQuiz and joins no club.
+	if role != "admin" {
+		database.Connector.Model(&entity.User{}).Where("id = ?", userID).Updates(map[string]interface{}{
+			"club_id":     club.ID,
+			"club_status": "approved",
+		})
+	}
 
 	if status == entity.ClubStatusPending {
 		var creator entity.User
@@ -1877,6 +1977,10 @@ func CoachCreateClub(w http.ResponseWriter, r *http.Request) {
 
 func CoachJoinClub(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r)
+	if middleware.GetUserRoleFromContext(r) == "admin" {
+		http.Error(w, `{"error":"Admins run JudoQuiz and don't belong to a club"}`, http.StatusForbidden)
+		return
+	}
 
 	var req struct {
 		ClubID uint `json:"club_id"`
@@ -2293,6 +2397,10 @@ func AdminInviteToClub(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"User has no email address"}`, http.StatusBadRequest)
 		return
 	}
+	if user.Role == "admin" {
+		http.Error(w, `{"error":"Admins run JudoQuiz and don't belong to a club"}`, http.StatusBadRequest)
+		return
+	}
 
 	adminID := middleware.GetUserIDFromContext(r)
 
@@ -2427,6 +2535,16 @@ func UpdateUserClub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
+
+	var target entity.User
+	if database.Connector.First(&target, targetID).Error != nil {
+		http.Error(w, `{"error":"User not found"}`, http.StatusNotFound)
+		return
+	}
+	if target.Role == "admin" && req.ClubID != nil {
+		http.Error(w, `{"error":"Admins run JudoQuiz and don't belong to a club"}`, http.StatusBadRequest)
+		return
+	}
 
 	database.Connector.Model(&entity.User{}).Where("id = ?", targetID).Updates(map[string]interface{}{
 		"club_id":     req.ClubID,

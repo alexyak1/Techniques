@@ -387,6 +387,8 @@ func ListPendingPhotos(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		q = q.Where("club_id = ?", *clubID)
+	} else if id, ok := adminClubFilter(r); ok {
+		q = q.Where("club_id = ?", id)
 	}
 	q.Order("created_at DESC").Find(&photos)
 	hydrateCompetitionPhotos(photos)

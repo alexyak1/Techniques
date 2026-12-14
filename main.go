@@ -143,6 +143,12 @@ func initDB() {
 	// them when it is added, this covers any row that still came out empty.
 	database.Connector.Exec("UPDATE clubs SET status = 'approved' WHERE status IS NULL OR status = ''")
 
+	// An admin runs JudoQuiz and belongs to no club; a club's own admins are its
+	// coaches. Accounts that were made admin while in a club leave it here.
+	if res := database.Connector.Exec("UPDATE users SET club_id = NULL, club_status = '' WHERE role = 'admin' AND (club_id IS NOT NULL OR club_status <> '')"); res.Error == nil && res.RowsAffected > 0 {
+		log.Printf("Removed %d admin account(s) from their club: admins belong to no club", res.RowsAffected)
+	}
+
 	// Backfill TV tokens for clubs that don't have one yet
 	var clubsWithoutToken []entity.Club
 	database.Connector.Where("tv_token IS NULL OR tv_token = ''").Find(&clubsWithoutToken)
@@ -343,6 +349,7 @@ func handleRequests() {
 	adminRoutes.Use(middleware.RequireRole("admin"))
 	adminRoutes.HandleFunc("/dashboard", controllers.AdminDashboard).Methods("GET")
 	adminRoutes.HandleFunc("/create-coach", controllers.AdminCreateCoach).Methods("POST")
+	adminRoutes.HandleFunc("/coaches", controllers.GetAllCoaches).Methods("GET")
 	adminRoutes.HandleFunc("/users", controllers.GetAllUsers).Methods("GET")
 	adminRoutes.HandleFunc("/users/{id}/role", controllers.UpdateUserRole).Methods("PUT")
 	adminRoutes.HandleFunc("/users/{id}/email", controllers.UpdateUserEmail).Methods("PUT")

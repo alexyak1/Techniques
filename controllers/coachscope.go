@@ -5,6 +5,7 @@ import (
 	"main/entity"
 	"main/middleware"
 	"net/http"
+	"strconv"
 )
 
 // Object-level authorization for the /coach routes.
@@ -81,12 +82,40 @@ func requireManageCompetition(w http.ResponseWriter, r *http.Request, compID uin
 }
 
 // requireClubForEvents guards the by-name-and-date event endpoints. They scope
-// their query to the coach's club, but only "if there is one", so a coach with
-// no approved club used to match every club's events.
+// their query to one club, but only "if there is one", so a coach with no
+// approved club used to match every club's events. An admin belongs to no club
+// and must say which one (club_id) so a rename or delete can't reach the
+// same-named event of another club.
 func requireClubForEvents(w http.ResponseWriter, r *http.Request, clubID *uint) bool {
-	if clubID != nil || middleware.GetUserRoleFromContext(r) == "admin" {
+	if clubID != nil {
 		return true
+	}
+	if middleware.GetUserRoleFromContext(r) == "admin" {
+		http.Error(w, `{"error":"Say which club the event belongs to (club_id)"}`, http.StatusBadRequest)
+		return false
 	}
 	http.Error(w, `{"error":"Coach is not associated with an approved club"}`, http.StatusForbidden)
 	return false
+}
+
+// eventClub is the club an event request acts on: a coach's own club or, for an
+// admin, the one named in the request.
+func eventClub(r *http.Request, requested *uint) *uint {
+	if middleware.GetUserRoleFromContext(r) == "admin" {
+		return requested
+	}
+	return getCoachClubID(middleware.GetUserIDFromContext(r))
+}
+
+// adminClubFilter is the club an admin narrowed a list to with ?club_id=.
+// ok is false for "all clubs" (no parameter, or not a number).
+func adminClubFilter(r *http.Request) (clubID uint, ok bool) {
+	if middleware.GetUserRoleFromContext(r) != "admin" {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(r.URL.Query().Get("club_id"), 10, 64)
+	if err != nil || id == 0 {
+		return 0, false
+	}
+	return uint(id), true
 }
