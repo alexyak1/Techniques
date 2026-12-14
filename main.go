@@ -362,6 +362,7 @@ func handleRequests() {
 	adminRoutes.HandleFunc("/merge-users", controllers.MergeUsers).Methods("POST")
 	adminRoutes.HandleFunc("/clubs", controllers.GetAllClubs).Methods("GET")
 	adminRoutes.HandleFunc("/clubs", controllers.CreateClub).Methods("POST")
+	adminRoutes.HandleFunc("/clubs/{id}", controllers.GetClubDetails).Methods("GET")
 	adminRoutes.HandleFunc("/clubs/{id}", controllers.DeleteClub).Methods("DELETE")
 	adminRoutes.HandleFunc("/club-applications", controllers.GetClubApplications).Methods("GET")
 	adminRoutes.HandleFunc("/clubs/{id}/approve", controllers.ApproveClub).Methods("PUT")

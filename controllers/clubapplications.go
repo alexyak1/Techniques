@@ -368,6 +368,86 @@ func GetClubApplications(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(apps)
 }
 
+// clubDetailView is what an admin sees when they open a club in the Clubs list:
+// the application, who made it and who is in the club now. The review queue
+// only holds applicants who confirmed their email, so this is also the only
+// place an admin can find out who is behind a club that is still waiting for one.
+type clubDetailView struct {
+	ID        uint             `json:"id"`
+	Name      string           `json:"name"`
+	City      string           `json:"city,omitempty"`
+	Notes     string           `json:"notes,omitempty"`
+	Status    string           `json:"status"`
+	AppliedAt *time.Time       `json:"applied_at,omitempty"`
+	Applicant *clubApplicant   `json:"applicant,omitempty"` // nil: made by an admin, or the account is gone
+	Members   []clubMemberView `json:"members"`
+}
+
+type clubApplicant struct {
+	ID            uint       `json:"id"`
+	Name          string     `json:"name"`
+	Email         string     `json:"email"`
+	Role          string     `json:"role"`
+	EmailVerified bool       `json:"email_verified"`
+	CreatedAt     time.Time  `json:"created_at"`
+	LastLoginAt   *time.Time `json:"last_login_at,omitempty"`
+}
+
+type clubMemberView struct {
+	ID   uint   `json:"id"`
+	Name string `json:"name"`
+	Role string `json:"role"`
+	// Pending: asked to join and not yet accepted by a coach.
+	Pending bool `json:"pending,omitempty"`
+}
+
+// GetClubDetails (admin) describes one club, whatever its status.
+func GetClubDetails(w http.ResponseWriter, r *http.Request) {
+	club, ok := loadClubFromPath(w, r)
+	if !ok {
+		return
+	}
+
+	view := clubDetailView{
+		ID:        club.ID,
+		Name:      club.Name,
+		City:      club.City,
+		Notes:     club.Notes,
+		Status:    club.Status,
+		AppliedAt: club.AppliedAt,
+		Members:   []clubMemberView{},
+	}
+
+	if club.ApplicantID != nil {
+		var u entity.User
+		if database.Connector.First(&u, *club.ApplicantID).Error == nil {
+			view.Applicant = &clubApplicant{
+				ID:            u.ID,
+				Name:          u.Name,
+				Email:         u.Email,
+				Role:          u.Role,
+				EmailVerified: u.EmailVerified,
+				CreatedAt:     u.CreatedAt,
+				LastLoginAt:   u.LastLoginAt,
+			}
+		}
+	}
+
+	// The same people the Clubs list counts as members: everyone pointing at the
+	// club, including a student whose request to join is still open.
+	var members []entity.User
+	database.Connector.Select("id, name, role, club_status").
+		Where("club_id = ?", club.ID).Order("role ASC, name ASC").Find(&members)
+	for _, m := range members {
+		view.Members = append(view.Members, clubMemberView{
+			ID: m.ID, Name: m.Name, Role: m.Role, Pending: m.ClubStatus == "pending",
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(view)
+}
+
 func loadClubFromPath(w http.ResponseWriter, r *http.Request) (entity.Club, bool) {
 	var club entity.Club
 	id, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
