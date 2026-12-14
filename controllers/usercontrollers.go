@@ -1706,6 +1706,9 @@ func AdminCreateCoach(w http.ResponseWriter, r *http.Request) {
 func GetAllUsers(w http.ResponseWriter, r *http.Request) {
 	var users []entity.User
 	database.Connector.Find(&users)
+	// Lets the list tell someone who signed up (and so can be sent a new
+	// verification link) from a profile a coach added.
+	setHasPasswordSlice(users)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(users)
@@ -2138,6 +2141,50 @@ func DeleteClub(w http.ResponseWriter, r *http.Request) {
 
 	database.Connector.Where("id = ?", clubID).Delete(&entity.Club{})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// AdminResendVerification (admin) mails an account a fresh email-verification
+// link. It is for people who signed up and never got, or couldn't find, the
+// first one (it often lands in spam). A profile a coach added has no password
+// and was never signed up, so a verification link means nothing to it: the club
+// invite is the way to bring that person in.
+func AdminResendVerification(w http.ResponseWriter, r *http.Request) {
+	targetID, err := strconv.ParseUint(mux.Vars(r)["id"], 10, 64)
+	if err != nil {
+		http.Error(w, `{"error":"Invalid user ID"}`, http.StatusBadRequest)
+		return
+	}
+
+	var user entity.User
+	if err := database.Connector.First(&user, targetID).Error; err != nil {
+		http.Error(w, `{"error":"User not found"}`, http.StatusNotFound)
+		return
+	}
+	switch {
+	case user.Email == "":
+		http.Error(w, `{"error":"This user has no email address."}`, http.StatusBadRequest)
+		return
+	case user.EmailVerified:
+		http.Error(w, `{"error":"This user has already verified their email."}`, http.StatusConflict)
+		return
+	case user.PasswordHash == "":
+		http.Error(w, `{"error":"This profile was added by a coach and has never signed up, so there is nothing to verify. Send a club invite instead."}`, http.StatusBadRequest)
+		return
+	}
+
+	// A few tries cover a mail that went astray; more than that is a mail flood.
+	if ok, wait := middleware.Allow(fmt.Sprintf("adminresend:%d", user.ID), 3, 10*time.Minute); !ok {
+		http.Error(w, fmt.Sprintf(`{"error":"A link was just sent to this address. Try again in %d minutes."}`, int(wait.Minutes())+1), http.StatusTooManyRequests)
+		return
+	}
+
+	if err := sendRegisterLink(user.Email); err != nil {
+		http.Error(w, `{"error":"The email could not be sent. Check the mail settings and try again."}`, http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "sent", "email": user.Email})
 }
 
 func DeleteUser(w http.ResponseWriter, r *http.Request) {

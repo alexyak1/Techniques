@@ -23,9 +23,12 @@ import (
 // A new club is private until a JudoQuiz admin approves it. Until then it is
 // left out of the club lists people join from and its TV slideshow link does
 // not resolve, but the person who started it can already use it: they become
-// its coach as soon as their email is confirmed (startClubForApplicant) and can
-// add students, competitions and events. Approval only decides whether the
-// club is public.
+// its coach (startClubForApplicant) and can add students, competitions and
+// events. Approval only decides whether the club is public.
+//
+// Only a signed-in user whose email is confirmed can start a club
+// (requireVerifiedEmail). There is deliberately no way to do it anonymously, for
+// instance from the open sign-up endpoint: bots filled the review queue that way.
 //
 // That is safe because every /coach handler keeps a coach inside their own club
 // (coachscope.go) and the mail a coach can trigger is capped while the club is
@@ -37,7 +40,7 @@ const (
 	maxClubNotesLen = 1000
 )
 
-// clubApplicationInput is the club part of a sign-up or apply request.
+// clubApplicationInput is the club part of an apply request.
 type clubApplicationInput struct {
 	Name  string `json:"club_name"`
 	City  string `json:"club_city"`
@@ -110,11 +113,26 @@ func hasPendingClub(userID uint) bool {
 	return n > 0
 }
 
+// requireVerifiedEmail answers the request itself, and returns false, unless the
+// user has confirmed their email address. Signing in already needs that, but the
+// rule is "only a verified user can create a club", so it is enforced where the
+// club is created and doesn't rest on how the session was obtained.
+func requireVerifiedEmail(w http.ResponseWriter, userID uint) bool {
+	var n int
+	database.Connector.Model(&entity.User{}).Where("id = ? AND email_verified = ?", userID, true).Count(&n)
+	if n == 0 {
+		http.Error(w, `{"error":"Confirm your email address before creating a club."}`, http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
 // vetNewClubName checks the name of a club that a coach or admin is creating
 // from inside their account, and answers the request itself when it isn't
 // acceptable. A coach may have one club waiting for review at a time and can't
 // reuse a name that is taken: every such club emails the admins, and anyone can
 // become a coach, so without a limit one account could fill the review queue.
+// Admins are the ones who review, so they skip the email and limit checks.
 func vetNewClubName(w http.ResponseWriter, userID uint, role, raw string) (string, bool) {
 	in := clubApplicationInput{Name: raw}
 	if msg := in.normalize(); msg != "" {
@@ -123,6 +141,9 @@ func vetNewClubName(w http.ResponseWriter, userID uint, role, raw string) (strin
 	}
 	if role == "admin" {
 		return in.Name, true
+	}
+	if !requireVerifiedEmail(w, userID) {
+		return "", false
 	}
 	if hasPendingClub(userID) {
 		http.Error(w, `{"error":"You already have a club waiting for approval."}`, http.StatusConflict)
@@ -181,7 +202,8 @@ func saveClubApplication(applicantID uint, in clubApplicationInput) (club entity
 // either they just verified it or they are already signed in. Register takes
 // over an existing unverified student account, so doing this at sign-up would
 // let anyone pull another person's student record into a club of their own by
-// typing that person's address.
+// typing that person's address. (Sign-up no longer takes a club at all; the
+// verification route only completes applications made before that changed.)
 func startClubForApplicant(userID uint) (club entity.Club, started bool) {
 	if database.Connector.
 		Where("applicant_id = ? AND status = ?", userID, entity.ClubStatusPending).
@@ -255,8 +277,8 @@ func attachClubApplication(user *entity.User) {
 	user.ClubApplication = &club
 }
 
-// ApplyForClub lets a signed-in student apply to start a club. The sign-up
-// form does the same for people without an account yet (see Register).
+// ApplyForClub lets a signed-in student with a confirmed email start a club.
+// There is no anonymous route: Register refuses club details.
 func ApplyForClub(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r)
 
@@ -267,6 +289,10 @@ func ApplyForClub(w http.ResponseWriter, r *http.Request) {
 	}
 	if user.Role != "student" {
 		http.Error(w, `{"error":"Coaches and admins create clubs from their account instead"}`, http.StatusForbidden)
+		return
+	}
+	if !user.EmailVerified {
+		http.Error(w, `{"error":"Confirm your email address before creating a club."}`, http.StatusForbidden)
 		return
 	}
 	// Starting a club makes them a member of it, which would silently take them

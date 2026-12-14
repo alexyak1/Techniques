@@ -32,16 +32,18 @@ func getFrontendURL() string {
 }
 
 // Register creates account (unverified) and sends verification email.
-// When club_name is present the sign-up is also an application to start that
-// club. The account stays an ordinary student account until the email is
-// verified; VerifyEmail then makes it the coach of the new club, which stays
-// private until an admin approves it (see clubapplications.go).
+//
+// It never creates a club. This endpoint is open to anyone, so a club made here
+// would be made by whoever can send a request, and bots did exactly that. A club
+// is started from a signed-in account (ApplyForClub), which means after the
+// email has been confirmed. club_name is still decoded only so that an old
+// sign-up form, or a script, is told so instead of being silently ignored.
 func Register(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
 		Name     string `json:"name"`
-		clubApplicationInput
+		ClubName string `json:"club_name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"Invalid JSON"}`, http.StatusBadRequest)
@@ -65,12 +67,9 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	applyingForClub := strings.TrimSpace(req.clubApplicationInput.Name) != ""
-	if applyingForClub {
-		if msg := req.clubApplicationInput.normalize(); msg != "" {
-			http.Error(w, `{"error":"`+msg+`"}`, http.StatusBadRequest)
-			return
-		}
+	if strings.TrimSpace(req.ClubName) != "" {
+		http.Error(w, `{"error":"Clubs can't be created while signing up. Create your account, confirm your email, then register your club from your profile."}`, http.StatusBadRequest)
+		return
 	}
 
 	var existing entity.User
@@ -86,14 +85,6 @@ func Register(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"Email already registered"}`, http.StatusConflict)
 			return
 		}
-		if applyingForClub && existing.Role != "student" {
-			http.Error(w, `{"error":"That email belongs to a coach or admin account. Please sign in instead."}`, http.StatusConflict)
-			return
-		}
-		if applyingForClub && clubNameTaken(req.clubApplicationInput.Name, existing.ID) {
-			http.Error(w, `{"error":"A club with that name already exists"}`, http.StatusConflict)
-			return
-		}
 		// Coach-created or unverified account — take it over, keep existing data (belts, competitions, club)
 		database.Connector.Model(&existing).Updates(map[string]interface{}{
 			"password_hash":  string(hash),
@@ -102,10 +93,6 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		})
 		user = existing
 	} else {
-		if applyingForClub && clubNameTaken(req.clubApplicationInput.Name, 0) {
-			http.Error(w, `{"error":"A club with that name already exists"}`, http.StatusConflict)
-			return
-		}
 		user = entity.User{
 			Email:         req.Email,
 			PasswordHash:  string(hash),
@@ -115,15 +102,6 @@ func Register(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := database.Connector.Create(&user).Error; err != nil {
 			http.Error(w, `{"error":"Failed to create user"}`, http.StatusInternalServerError)
-			return
-		}
-	}
-
-	// The admins hear about the club when the email is verified, not now: until
-	// then nobody has shown that the address belongs to the applicant.
-	if applyingForClub {
-		if _, _, err := saveClubApplication(user.ID, req.clubApplicationInput); err != nil {
-			http.Error(w, `{"error":"Failed to save the club application"}`, http.StatusInternalServerError)
 			return
 		}
 	}
@@ -183,9 +161,11 @@ func VerifyEmail(w http.ResponseWriter, r *http.Request) {
 		"last_seen_at":   now,
 	})
 
-	// Someone who signed up with a club becomes its coach now that the address is
-	// proven to be theirs, so they can start filling the club in at once. It is
-	// idempotent, which covers a second register link being used.
+	// Sign-up no longer takes a club, but applications made while it did may still
+	// be waiting for their email to be confirmed. Their applicant becomes the coach
+	// now that the address is proven to be theirs. It is idempotent, which covers a
+	// second register link being used, and does nothing for anyone without such an
+	// application.
 	var verified entity.User
 	if database.Connector.Where("email = ?", vt.Email).First(&verified).Error == nil {
 		startClubForApplicant(verified.ID)
@@ -270,6 +250,26 @@ func Login(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(authResponse{User: user, Token: token})
 }
 
+// sendRegisterLink replaces any unused sign-up link for the address with a new
+// one (valid for 24 hours) and emails it.
+func sendRegisterLink(addr string) error {
+	database.Connector.Model(&entity.VerificationToken{}).
+		Where("email = ? AND purpose = ? AND used = ?", addr, "register", false).
+		Update("used", true)
+
+	token := email.GenerateToken()
+	vt := entity.VerificationToken{
+		Email:     addr,
+		Token:     token,
+		Purpose:   "register",
+		ExpiresAt: time.Now().Add(24 * time.Hour),
+	}
+	database.Connector.Create(&vt)
+
+	link := fmt.Sprintf("%s/verify?token=%s", getFrontendURL(), token)
+	return email.SendVerificationLink(addr, link, "register")
+}
+
 // ResendVerification resends the verification email
 func ResendVerification(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -289,22 +289,7 @@ func ResendVerification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Invalidate old tokens
-	database.Connector.Model(&entity.VerificationToken{}).
-		Where("email = ? AND purpose = ? AND used = ?", req.Email, "register", false).
-		Update("used", true)
-
-	token := email.GenerateToken()
-	vt := entity.VerificationToken{
-		Email:     req.Email,
-		Token:     token,
-		Purpose:   "register",
-		ExpiresAt: time.Now().Add(24 * time.Hour),
-	}
-	database.Connector.Create(&vt)
-
-	link := fmt.Sprintf("%s/verify?token=%s", getFrontendURL(), token)
-	if err := email.SendVerificationLink(req.Email, link, "register"); err != nil {
+	if err := sendRegisterLink(req.Email); err != nil {
 		http.Error(w, `{"error":"We couldn't send the verification email. Please try again in a few minutes."}`, http.StatusInternalServerError)
 		return
 	}
